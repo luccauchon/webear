@@ -167,7 +167,9 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
     _get_vix = _args.get("get_vix", False)
     _proxy_spx = _args.get("proxy_spx", False)
     _filter_per_day = _args.get("filter_per_day", [])
-    _meta_info = ""
+    _flatten_multi_index = _args.get("flatten_multi_index", False)
+    _remove_multi_index = _args.get("remove_multi_index", False)
+    _meta_info, df_main, df_vix = "", None, None
     if _proxy_spx:  # Préséance sur realtime
         assert _ticker in ["^GSPC"]
         assert _dataset_id.startswith("intraday")
@@ -320,6 +322,18 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
         df_main = resample_macro_candles(df=df_main, n=n_bars, timeframe=_dataset_id, ticker=_ticker)
         if _get_vix:
             df_vix = resample_macro_candles(df=df_main, n=n_bars, timeframe=_dataset_id, ticker="^VIX")
+    if bool(_flatten_multi_index):
+        if isinstance(df_main.columns, pd.MultiIndex):
+            df_main.columns = ['_'.join(str(c) for c in col).strip('_') for col in df_main.columns]
+        if df_vix is not None:
+            if isinstance(df_vix.columns, pd.MultiIndex):
+                df_vix.columns = ['_'.join(str(c) for c in col).strip('_') for col in df_vix.columns]
+    if bool(_remove_multi_index):
+        if isinstance(df_main.columns, pd.MultiIndex):
+            df_main.columns = df_main.columns.get_level_values(0)
+        if df_vix is not None:
+            if isinstance(df_vix.columns, pd.MultiIndex):
+                df_vix.columns = df_vix.columns.get_level_values(0)
     ###########################################################################
     # Retour des valeurs
     ###########################################################################
