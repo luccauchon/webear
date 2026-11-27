@@ -27,11 +27,11 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared):
 
     def _run(**_base_args):
         results_optimization = entry_point_supertrend(args=SimpleNamespace(**_base_args))
-        _base_args.update({"optimize": False, "verify_parity": True, "filepath": results_optimization["model_path"], "clip_n": _base_args["trim_start_n"]-100})
+        _base_args.update({"optimize": False, "verify_parity": True, "filepath": results_optimization["model_path"], "clip_n": _base_args["trim_start_n"]-500})
         results_verification = entry_point_supertrend(args=SimpleNamespace(**_base_args))
         _warn_str = '🔴' if not (0 == results_verification["n_mismatch"] and 0 == results_verification["n_entry_mismatch"] and 0 == results_verification["n_exit_mismatch"]) else ''
-        _str = (f"📊{_warn_str}[Train: {results_optimization['model_to_save']['train_start'].strftime("%Y%m%d_%H%M%S")} ➔ {results_optimization['model_to_save']['train_end'].strftime("%Y%m%d_%H%M%S")}] |"
-                f" [Test: {results_optimization['model_to_save']['test_start'].strftime("%Y%m%d_%H%M%S")} ➔ {results_optimization['model_to_save']['test_end'].strftime("%Y%m%d_%H%M%S")}] | "
+        _str = (f"📊{_warn_str}[Train: {results_optimization['model_to_save']['train_start'].strftime("%Y%m%d")} ➔ {results_optimization['model_to_save']['train_end'].strftime("%Y%m%d")}] |"
+                f" [Test: {results_optimization['model_to_save']['test_start'].strftime("%Y%m%d")} ➔ {results_optimization['model_to_save']['test_end'].strftime("%Y%m%d")}] | "
                 f"TEST WR: {results_optimization['test_stats']['win_rate']:.1%} / Dens: {results_optimization['test_stats']['density']:.1%} | "
                 f"TRAIN WR: {results_optimization['train_stats']['win_rate']:.1%} / Dens: {results_optimization['train_stats']['density']:.1%}")
         return _str
@@ -55,10 +55,18 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared):
 
 
 def entry():
-    nb_worker = 12
+    ###########################################################################
+    #
+    ###########################################################################
+    nb_worker = 8
     _g_kwargs = {"dataset_id": "day", "ticker": "^GSPC", "st_multiplier": (2, 2), "dte": (5, 21), "trim_start_n": 6464,
-                 "n_optuna_trials": 10, "train_test_split": 0.9, "n_splits": 5, "rolling_function": "tscv", "min_trades_per_fold": 12, "variance_penalty_factor": 1,
-                 "output_dir": "optimization_lot_1"}
+                 "n_optuna_trials": 2000, "train_test_split": 0.9, "n_splits": 5, "rolling_function": "tscv", "min_trades_per_fold": 12, "variance_penalty_factor": 1,
+                 "output_dir": "optimization_lot"}
+
+    ###########################################################################
+    #
+    ###########################################################################
+    _g_kwargs.update({"output_dir": f"optimization_lot_{_g_kwargs['n_optuna_trials']}"})
     data_from_workers = []
     # Construction des cas à traiter
     use_cases = []
@@ -84,6 +92,10 @@ def entry():
     # Récupération des résultats
     for k in range(0, nb_worker):
         data_from_workers.extend(out__shared[k].get())
+
+    ###########################################################################
+    #
+    ###########################################################################
     liste_triee = sorted(data_from_workers, key=lambda x: float(re.search(r"TEST WR:\s*([\d.]+)", x).group(1)))
     print("\n".join(liste_triee))
 
