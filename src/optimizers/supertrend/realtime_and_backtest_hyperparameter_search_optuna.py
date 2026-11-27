@@ -28,7 +28,6 @@ from fetchers.data_factory import factory_load_data
 import plotly.graph_objects as go
 from datetime import datetime
 import sys
-
 try:
     import optuna
 
@@ -1173,8 +1172,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     datasets intraday -> augmenter `step`.
     """
     loaded = load_model(filepath)
-    if loaded is None:
-        return {"n_checked": 0, "n_mismatch": 0, "mismatches": [], "error": "model_not_found"}
+    assert loaded is not None
     params, _args, command_line = loaded
 
     if current_args is not None:
@@ -1190,7 +1188,6 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
                 )
 
     df = prepare_df(df)
-    # Pas de _assert_data_fresh ici : diagnostic historique, données volontairement tronquées.
 
     stats = backtest_credit_spreads(df=df, params=params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
     entries = {int(df.index.get_loc(t["entry_date"])): t for t in stats["trades"]}
