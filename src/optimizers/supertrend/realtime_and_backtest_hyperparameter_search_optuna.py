@@ -867,14 +867,13 @@ def optimization(df: pd.DataFrame, _args):
     full_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
     print_stats("Full Dataset", full_stats, getattr(_args, "contract_multiplier", 100))
 
-    model_to_save = {**best_params, "args": vars(_args), "command_line": _args.command_line}
-    model_to_save["test_stats"] = test_stats
+    model_to_save = {**best_params, "args": vars(_args), "command_line": _args.command_line, "train_start": train_df.index[0], "train_end": train_df.index[-1], "test_start": test_df.index[0], "test_end": test_df.index[-1], "test_stats": test_stats}
     model_to_save["test_stats"]["trades"] = []
     model_to_save["train_stats"] = train_stats
     model_to_save["train_stats"]["trades"] = []
     model_to_save["full_stats"] = full_stats
     model_to_save["full_stats"]["trades"] = []
-    output_dir = "super_trend_indicator__models"
+    output_dir = getattr(_args, "output_dir", "super_trend_indicator__models")
     os.makedirs(output_dir, exist_ok=True)
     _str_partname = (f"trainwr{train_stats['win_rate']:.6f}_trainden{train_stats['density']:.6f}_"
                      f"testwr{test_stats['win_rate']:.6f}_testden{test_stats['density']:.6f}")
@@ -887,7 +886,7 @@ def optimization(df: pd.DataFrame, _args):
         json.dump(model_to_save, f, indent=4, default=json_serial)
     print(f"\n💾 Best parameters successfully saved to {model_path}")
 
-    return {"study": study, "best_params": best_params, "full_stats": full_stats, "model_path": model_path, "train_stats": train_stats, "test_stats": test_stats}
+    return {"study": study, "best_params": best_params, "full_stats": full_stats, "model_path": model_path, "model_to_save":model_to_save, "train_stats": train_stats, "test_stats": test_stats}
 
 
 # ----------------------------------------------------------------------------
@@ -994,6 +993,7 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
     _risk_free_rate = getattr(_args, "risk_free_rate", 0.035)
     _dividend_yield = getattr(_args, "dividend_yield", 0.013)
     _cost_per_spread = getattr(_args, "cost_per_spread", 0.5)
+    _contract_multiplier = getattr(_args, "contract_multiplier", 100)
     width = max(float(p["spread_width"]), _strike_step)
     exit_days = max(1, int(round(dte * float(p["exit_fraction"]))))
 
@@ -1077,10 +1077,8 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
         remaining_cal_days = max(0, last_exit["dte"] - elapsed_cal_days)
         sig = iv_arr[-1]
         sig = sig if (np.isfinite(sig) and sig > 0.0) else 0.20
-        exit_value = credit_spread_value(last_exit["side"], close[-1], last_exit["short_strike"],
-                                         last_exit["long_strike"], remaining_cal_days / 365.0,
-                                         sig, _args.risk_free_rate, _args.dividend_yield)
-        pnl = last_exit["credit"] - exit_value - _args.cost_per_spread
+        exit_value = credit_spread_value(last_exit["side"], close[-1], last_exit["short_strike"],last_exit["long_strike"], remaining_cal_days / 365.0, sig, _risk_free_rate, _dividend_yield)
+        pnl = last_exit["credit"] - exit_value - _cost_per_spread
 
         if last_exit["reason"] == "opposite_signal":
             entry_spot = close[last_exit["entry_idx"]]
@@ -1103,7 +1101,7 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
                   f"{out['entry_date'].date()} ({out['short_strike']:.0f}/{out['long_strike']:.0f})")
             print(f"   Raison           : {out['reason']} | durée {elapsed_cal_days} j cal.")
             print(f"   Crédit initial   : {out['credit']:.2f} pts | Valeur de fermeture estimée : {exit_value:.2f} pts")
-            print(f"   PnL réalisé est. : {pnl:+.2f} pts (${pnl * _args.contract_multiplier:+,.0f})")
+            print(f"   PnL réalisé est. : {pnl:+.2f} pts (${pnl * _contract_multiplier:+,.0f})")
             if "reenter" in out:
                 re = out["reenter"]
                 print(f"   ➕ RÉENTRÉE au même close : {re['side'].upper().replace('_', ' ')} "
@@ -1120,8 +1118,8 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
             print(f"  🎯 Short Strike     : {position['short_strike']:.2f}")
             print(f"  🛡️ Long Strike      : {position['long_strike']:.2f}")
             print(f"  📏 Spread Width     : {abs(position['short_strike'] - position['long_strike']):.2f} pts")
-            print(f"  💵 Est. Credit      : {position['credit']:.2f} pts (${position['credit'] * _args.contract_multiplier:,.0f})")
-            print(f"  ⚠️ Max Loss         : {position['max_loss']:.2f} pts (${position['max_loss'] * _args.contract_multiplier:,.0f})")
+            print(f"  💵 Est. Credit      : {position['credit']:.2f} pts (${position['credit'] * _contract_multiplier:,.0f})")
+            print(f"  ⚠️ Max Loss         : {position['max_loss']:.2f} pts (${position['max_loss'] * _contract_multiplier:,.0f})")
             print(f"  📈 Return on Risk   : {(position['credit'] / position['max_loss']) * 100:.2f}%")
             print(f"  ⏳ Target DTE       : {dte} calendar days")
             print(f"  🏁 Exit Target      : {exit_days} calendar days (ou flip opposé)")
@@ -1134,13 +1132,13 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
         remaining_cal_days = max(0, position["dte"] - elapsed_cal_days)
         sig = iv_arr[-1]
         sig = sig if (np.isfinite(sig) and sig > 0.0) else 0.20
-        exit_value = credit_spread_value(position["side"], close[-1], position["short_strike"],position["long_strike"], remaining_cal_days / 365.0, sig, _.risk_free_rate, _dividend_yield)
+        exit_value = credit_spread_value(position["side"], close[-1], position["short_strike"],position["long_strike"], remaining_cal_days / 365.0, sig, _risk_free_rate, _dividend_yield)
         unrealized_pnl = position["credit"] - exit_value - _cost_per_spread
         if verbose:
             print(f"\n✋ HOLD: position simulée {position['side'].upper().replace('_', ' ')} ouverte le "
                   f"{position['entry_date'].date()} ({position['short_strike']:.0f}/{position['long_strike']:.0f})")
             print(f"  💵 Crédit initial   : {position['credit']:.2f} pts | Valeur actuelle : {exit_value:.2f} pts")
-            print(f"  📊 PnL latent       : {unrealized_pnl:+.2f} pts (${unrealized_pnl * _args.contract_multiplier:+,.0f})")
+            print(f"  📊 PnL latent       : {unrealized_pnl:+.2f} pts (${unrealized_pnl * _contract_multiplier:+,.0f})")
             print(f"  🏁 Sortie temps dans {max(0, position['exit_days'] - elapsed_cal_days)} j cal. (ou flip opposé)")
             print("  ℹ️ Le backtest n'ouvrirait PAS de nouvelle position ici (position déjà ouverte).")
             print("=" * 60)
@@ -1202,6 +1200,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     print("\n" + "=" * 80)
     print("🧪 VÉRIFICATION DE PARITÉ REALTIME <-> BACKTEST (entrées ET sorties)")
     print("=" * 80)
+    print(f"Model: {filepath}")
     print(f"Backtest: {stats['n_trades']} trades | step={step} | {len(df)} bougies")
 
     n_checked = 0
@@ -1386,6 +1385,12 @@ def parse_args():
         default=6464,
         help="Nombre de chandelles à retirer au début du dataset (utile pour simuler un historique initial manquant). 0 = aucun retrait."
     )
+    data_group.add_argument(
+        "--output-dir",
+        type=str,
+        default="super_trend_indicator__models",
+        help=""
+    )
 
     # --- Groupe 3: Paramètres d'optimisation (Optuna) ---
     opt_group = parser.add_argument_group("Paramètres d'optimisation (Optuna)")
@@ -1508,8 +1513,8 @@ def entry(args):
         data = prepare_df(data)
         if args.clip_n > 0:
             data = data.iloc[0:-args.clip_n].copy()
-        verify_realtime_parity(df=data, filepath=args.filepath, step=1, current_args=args)
-        return None
+        results_of_verify_parity = verify_realtime_parity(df=data, filepath=args.filepath, step=1, current_args=args)
+        return results_of_verify_parity
 
     elif getattr(args,"ploty", False):
         data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True})
