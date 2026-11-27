@@ -19,7 +19,6 @@ from argparse import Namespace
 from multiprocessing import freeze_support, Lock, Process, Queue, Value
 from constants import TITLE_WEBEAR, HISTORIAN_ARGUS
 from runners.atr_probability_zone import entry as atr_probability_zone
-from optimizers.quantloop.quant_morning_alpha_miner import entry as quant_morning_alpha_miner
 from optimizers.quantloop.quant_morning_beta_miner_realtime_and_backtesting import entry as quant_morning_beta_miner
 from runners.streak_probability_informer import entry as streak_probability_entry
 from crusaders.SPX_drop.player import entry as spx_drop_player_entry
@@ -204,28 +203,37 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, _jjj):
                     all_results_computed.append({k: (streaker_results["proba_txt"] , {"realtime": v["realtime"]}) })
                 if k == "quant":
                     if v.get("compute_win_rate", False):
+                        with open("traces.txt", "a", encoding="utf-8") as fichier_log:
+                            try:
+                                fichier_log.write("\n" + "=" * 80 + "\n")
+                                fichier_log.write(f"{datetime.now()}")
+                                fichier_log.write(f"Màj des fichiers stats.json et win_rate.json @ {datetime.now()} \n")
+                                fichier_log.write("\n" + "=" * 80 + "\n")
+                            except Exception as eeee:
+                                print(eeee)
+                                traceback.print_exc()
                         quant_morning_beta_miner(args=Namespace(realtime=False, ticker=v["ticker"], st1="", st2="", et1="", et2="", seuil_pos="", models_dir="",
                                                                 extract_experiences_configuration=v["models_dir"]))
-
-                    # Trouver la valeur maximale strictement inférieure à 'maintenant'
-                    st2 = max((h for h in v["quant__st2"] if h <= datetime.now().strftime('%H:%M')), default=None)
-                    key_for_quant_request = f'{st2}_{v["seuil_pos"]}____{datetime.now().strftime('%Y-%m-%d')}'
-                    _payload = ()
-                    with cache_disque as cache:
-                        with cache.transact():
-                            if key_for_quant_request in cache:
-                                _payload = cache[key_for_quant_request]
-                    if (0 == len(_payload) or _payload is None) and is_market_open():
-                        result_quant = quant_morning_beta_miner(args=Namespace(realtime=True, ticker=v["ticker"], st1=v["st1"], st2=st2, et1=v["et1"], et2=v["et2"], seuil_pos=v["seuil_pos"], models_dir=v["models_dir"]))
-                        action, strike_price, win_rate, timestamp = result_quant["action"], result_quant["strike_price"], result_quant["win_rate"], datetime.now().time()
-                        tmp_lst = [{'strike_price': int(strike_price), 'win_rate': win_rate, 'action': action, 'timestamp': timestamp}]
+                    else:
+                        # Trouver la valeur maximale strictement inférieure à 'maintenant'
+                        st2 = max((h for h in v["quant__st2"] if h <= datetime.now().strftime('%H:%M')), default=None)
+                        key_for_quant_request = f'{st2}_{v["seuil_pos"]}____{datetime.now().strftime('%Y-%m-%d')}'
+                        _payload = ()
                         with cache_disque as cache:
                             with cache.transact():
-                                cache[key_for_quant_request] = (strike_price, tmp_lst)
-                        all_results_computed.append({k: (str(int(strike_price)), tmp_lst)})
-                    else:
-                        strike_price, tmp_lst = _payload
-                        all_results_computed.append({k: (str(int(strike_price)), tmp_lst)})
+                                if key_for_quant_request in cache:
+                                    _payload = cache[key_for_quant_request]
+                        if (0 == len(_payload) or _payload is None) and is_market_open():
+                            result_quant = quant_morning_beta_miner(args=Namespace(realtime=True, ticker=v["ticker"], st1=v["st1"], st2=st2, et1=v["et1"], et2=v["et2"], seuil_pos=v["seuil_pos"], models_dir=v["models_dir"]))
+                            action, strike_price, win_rate, timestamp = result_quant["action"], result_quant["strike_price"], result_quant["win_rate"], datetime.now().time()
+                            tmp_lst = [{'strike_price': int(strike_price), 'win_rate': win_rate, 'action': action, 'timestamp': timestamp}]
+                            with cache_disque as cache:
+                                with cache.transact():
+                                    cache[key_for_quant_request] = (strike_price, tmp_lst)
+                            all_results_computed.append({k: (str(int(strike_price)), tmp_lst)})
+                        else:
+                            strike_price, tmp_lst = _payload
+                            all_results_computed.append({k: (str(int(strike_price)), tmp_lst)})
                 if k == "cleaner":
                     gc.collect()
                     # Récupérer l'identifiant du processus actuel
@@ -241,10 +249,16 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, _jjj):
                 print(eee)
                 traceback.print_exc()
                 with open("erreurs_dans_worker.txt", "a", encoding="utf-8") as fichier_log:
-                    fichier_log.write(f"{k=}  {v=}\n")
-                    fichier_log.write(f"Erreur : {eee}\n")
-                    fichier_log.write(traceback.format_exc())
-                    fichier_log.write("\n" + "=" * 80 + "\n")  # Séparateur visuel entre les erreurs
+                    try:
+                        fichier_log.write("\n" + "=" * 80 + "\n")
+                        fichier_log.write(f"{datetime.now()}")
+                        fichier_log.write(f"{k=}  {v=}\n")
+                        fichier_log.write(f"Erreur : {eee}\n")
+                        fichier_log.write(traceback.format_exc())
+                        fichier_log.write("\n" + "=" * 80 + "\n")
+                    except Exception as eeee:
+                        print(eeee)
+                        traceback.print_exc()
     cache_disque.close()
     # Quit
 
@@ -265,7 +279,7 @@ def entry():
     # VERA
     vera__kwargs = {"ticker": ticker, "tightness_weight": 0.33, "n_trials": 250, "n_split": 0.8}
     # ATR ZONE
-    horizontal_lines__nb_worker, horizontal_lines__tightness_weights, horizontal_lines__n_trials = 4, [0., 0.1, 0.2, 0.333, 0.5, 0.666, 0.777, 0.999, 2, 16], 1250
+    horizontal_lines__nb_worker, horizontal_lines__tightness_weights, horizontal_lines__n_trials = 4, [0., 0.1, 0.2, 0.333, 0.444, 0.555, 0.666, 0.777, 0.888, 0.999, 2., 16.], 1250
     horizontal_lines__max_lines, horizontal_lines__max_lines_h0, horizontal_lines__max_week_h5 = 3, 5, 4
     hirozontal_lines__n_split_year_h240, hirozontal_lines__n_split_quarter_h80, hirozontal_lines__n_split = 0.88, 0.88, 0.9
     # HISTORIAN
@@ -1093,8 +1107,8 @@ def entry():
             scheduler.add_job(request_for_quant, 'cron',day_of_week='mon-fri', hour='9', minute='45,50,55',kwargs=_tmp_kwargs)
             scheduler.add_job(request_for_quant, 'cron',day_of_week='mon-fri', hour='10-14', minute='*/5',kwargs=_tmp_kwargs)
             scheduler.add_job(request_for_quant, 'cron',day_of_week='mon-fri', hour='15', minute='0,5,10,15,20,25,30',kwargs=_tmp_kwargs)
-            scheduler.add_job(request_for_quant,'cron',day_of_week='fri',hour=21,minute=0,kwargs=_tmp_kwargs|{"compute_win_rate": True})
             scheduler.add_job(request_for_quant, 'date', kwargs=_tmp_kwargs)
+        scheduler.add_job(request_for_quant, 'cron', day_of_week='mon-thu', hour=23, minute=0, kwargs={**quant__kwargs} | {"compute_win_rate": True})
     if starter_auth["quant"]: setup_quant()
 
     ###########################################################################
@@ -1148,9 +1162,13 @@ def entry():
                 print(eee)
                 traceback.print_exc()
                 with open("erreurs_dans_dump_historian.txt", "a", encoding="utf-8") as fichier_log:
-                    fichier_log.write(f"Erreur : {eee}\n")
-                    fichier_log.write(traceback.format_exc())
-                    fichier_log.write("\n" + "=" * 40 + "\n")  # Séparateur visuel entre les erreurs
+                    try:
+                        fichier_log.write(f"Erreur : {eee}\n")
+                        fichier_log.write(traceback.format_exc())
+                        fichier_log.write("\n" + "=" * 40 + "\n")  # Séparateur visuel entre les erreurs
+                    except Exception as eeee:
+                        print(eeee)
+                        traceback.print_exc()
         kwargs = {"info": argus__information_displayed, "output_dir": historian__output_dir, "accumulator_historian": historian__accumulator}
         scheduler.add_job(request_for_historian_dump, 'cron', day_of_week='mon-fri', hour='9', minute='30-59', kwargs=kwargs)
         scheduler.add_job(request_for_historian_dump, 'cron', day_of_week='mon-fri', hour='10-15', minute='*', kwargs=kwargs)
@@ -1357,11 +1375,16 @@ def entry():
             print(eee)
             traceback.print_exc()
             with open("erreurs_dans_boucle_affichage.txt", "a", encoding="utf-8") as fichier_log:
-                fichier_log.write(f"{k=}  {v=}\n")
-                fichier_log.write(f"Erreur : {eee}\n")
-                fichier_log.write(traceback.format_exc())
-                fichier_log.write("\n" + "=" * 80 + "\n")  # Séparateur visuel entre les erreurs
-
+                try:
+                    fichier_log.write("\n" + "=" * 80 + "\n")
+                    fichier_log.write(f"{datetime.now()}")
+                    fichier_log.write(f"{k=}  {v=}\n")
+                    fichier_log.write(f"Erreur : {eee}\n")
+                    fichier_log.write(traceback.format_exc())
+                    fichier_log.write("\n" + "=" * 80 + "\n")
+                except Exception as eeee:
+                    print(eeee)
+                    traceback.print_exc()
 
 if __name__ == "__main__":
     freeze_support()
