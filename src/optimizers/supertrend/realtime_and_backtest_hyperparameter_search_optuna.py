@@ -743,7 +743,7 @@ def check_robustness(df: pd.DataFrame, best_params: dict, n_perturbations, _args
     print("🛡️ TEST DE ROBUSTESSE DES PARAMÈTRES (Perturbation)")
     print("=" * 80)
 
-    base_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=_args.risk_free_rate, div_yield=_args.dividend_yield, strike_step=_args.strike_step, cost_per_spread=_args.cost_per_spread)
+    base_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
     base_score = base_stats["win_rate"] + 0.15 * float(np.tanh(base_stats["avg_roi"]))
     print(f"Score de base (Win Rate + ROI pondéré) : {base_score:.4f}")
     print(f"  -> Win Rate: {base_stats['win_rate']:.2%} | Avg ROI: {base_stats['avg_roi']:.2%}")
@@ -759,7 +759,7 @@ def check_robustness(df: pd.DataFrame, best_params: dict, n_perturbations, _args
             if key in perturbed_params:
                 perturbed_params[key] = max(1, perturbed_params[key] + np.random.randint(-2, 3))
 
-        stats = backtest_credit_spreads(df=df, params=perturbed_params, risk_free=_args.risk_free_rate, div_yield=_args.dividend_yield, strike_step=_args.strike_step, cost_per_spread=_args.cost_per_spread)
+        stats = backtest_credit_spreads(df=df, params=perturbed_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
         score = stats["win_rate"] + 0.15 * float(np.tanh(stats["avg_roi"]))
         perturbed_scores.append(score)
 
@@ -859,7 +859,7 @@ def optimization(df: pd.DataFrame, _args):
         print("✅ SUCCÈS : Le modèle se généralise bien aux données non vues.")
     print("=" * 80)
 
-    if _args.plot:
+    if getattr(_args,"plot",False):
         plot_test_trades(test_df, test_stats["trades"], best_params, ticker=_args.ticker, timeframe_name=timeframe_name)
 
     check_robustness(df=df, best_params=best_params, n_perturbations=5, _args=_args)
@@ -878,17 +878,16 @@ def optimization(df: pd.DataFrame, _args):
     os.makedirs(output_dir, exist_ok=True)
     _str_partname = (f"trainwr{train_stats['win_rate']:.6f}_trainden{train_stats['density']:.6f}_"
                      f"testwr{test_stats['win_rate']:.6f}_testden{test_stats['density']:.6f}")
-    model_path = os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json")
+    model_path = os.path.abspath(os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json"))
     with open(model_path, 'w') as f:
         def json_serial(obj):
             if hasattr(obj, 'isoformat'):
                 return obj.isoformat()
             raise TypeError(f"Type {type(obj)} non sérialisable")
-
         json.dump(model_to_save, f, indent=4, default=json_serial)
     print(f"\n💾 Best parameters successfully saved to {model_path}")
 
-    return {"study": study, "best_params": best_params, "full_stats": full_stats, "model_path": model_path}
+    return {"study": study, "best_params": best_params, "full_stats": full_stats, "model_path": model_path, "train_stats": train_stats, "test_stats": test_stats}
 
 
 # ----------------------------------------------------------------------------
@@ -991,7 +990,11 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
     bear_f = feat["bear_filters"].astype(bool).to_numpy()
 
     dte = int(p["dte"])
-    width = max(float(p["spread_width"]), _args.strike_step)
+    _strike_step = getattr(_args, "strike_step", 5.0)
+    _risk_free_rate = getattr(_args, "risk_free_rate", 0.035)
+    _dividend_yield = getattr(_args, "dividend_yield", 0.013)
+    _cost_per_spread = getattr(_args, "cost_per_spread", 0.5)
+    width = max(float(p["spread_width"]), _strike_step)
     exit_days = max(1, int(round(dte * float(p["exit_fraction"]))))
 
     def try_open(side: str, i: int):
@@ -1003,22 +1006,22 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
         if not (np.isfinite(spot_i) and np.isfinite(atr_i) and np.isfinite(st_i) and atr_i > 0.0):
             return None
         if not np.isfinite(sig) or sig <= 0.0: sig = 0.20
-        min_otm = max(_args.strike_step, float(p["otm_buffer_atr"]) * atr_i)
+        min_otm = max(_strike_step, float(p["otm_buffer_atr"]) * atr_i)
         t_entry = dte / 365.0
         if side == "bull_put":
             raw_strike = st_i + float(p["strike_offset_atr"]) * atr_i
-            short_strike = round_strike(min(raw_strike, spot_i - min_otm), _args.strike_step)
-            long_strike = round_strike(short_strike - width, _args.strike_step)
+            short_strike = round_strike(min(raw_strike, spot_i - min_otm), _strike_step)
+            long_strike = round_strike(short_strike - width, _strike_step)
             if long_strike <= 0.0 or short_strike <= long_strike or short_strike >= spot_i: return None
-            short_price = bs_price(spot_i, short_strike, t_entry, _args.risk_free_rate, _args.dividend_yield, sig, "put")
-            long_price = bs_price(spot_i, long_strike, t_entry, _args.risk_free_rate, _args.dividend_yield, sig, "put")
+            short_price = bs_price(spot_i, short_strike, t_entry, _risk_free_rate, _dividend_yield, sig, "put")
+            long_price = bs_price(spot_i, long_strike, t_entry, _risk_free_rate, _dividend_yield, sig, "put")
         else:
             raw_strike = st_i - float(p["strike_offset_atr"]) * atr_i
-            short_strike = round_strike(max(raw_strike, spot_i + min_otm), _args.strike_step)
-            long_strike = round_strike(short_strike + width, _args.strike_step)
+            short_strike = round_strike(max(raw_strike, spot_i + min_otm), _strike_step)
+            long_strike = round_strike(short_strike + width, _strike_step)
             if short_strike <= 0.0 or long_strike <= short_strike or short_strike <= spot_i: return None
-            short_price = bs_price(spot_i, short_strike, t_entry, _args.risk_free_rate, _args.dividend_yield, sig, "call")
-            long_price = bs_price(spot_i, long_strike, t_entry, _args.risk_free_rate, _args.dividend_yield, sig, "call")
+            short_price = bs_price(spot_i, short_strike, t_entry, _risk_free_rate, _dividend_yield, sig, "call")
+            long_price = bs_price(spot_i, long_strike, t_entry, _risk_free_rate, _dividend_yield, sig, "call")
         credit = float(short_price - long_price)
         if credit <= 0.0: return None
         max_loss = abs(float(short_strike - long_strike)) - credit
@@ -1131,10 +1134,8 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
         remaining_cal_days = max(0, position["dte"] - elapsed_cal_days)
         sig = iv_arr[-1]
         sig = sig if (np.isfinite(sig) and sig > 0.0) else 0.20
-        exit_value = credit_spread_value(position["side"], close[-1], position["short_strike"],
-                                         position["long_strike"], remaining_cal_days / 365.0,
-                                         sig, _args.risk_free_rate, _args.dividend_yield)
-        unrealized_pnl = position["credit"] - exit_value - _args.cost_per_spread
+        exit_value = credit_spread_value(position["side"], close[-1], position["short_strike"],position["long_strike"], remaining_cal_days / 365.0, sig, _.risk_free_rate, _dividend_yield)
+        unrealized_pnl = position["credit"] - exit_value - _cost_per_spread
         if verbose:
             print(f"\n✋ HOLD: position simulée {position['side'].upper().replace('_', ' ')} ouverte le "
                   f"{position['entry_date'].date()} ({position['short_strike']:.0f}/{position['long_strike']:.0f})")
@@ -1193,9 +1194,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     df = prepare_df(df)
     # Pas de _assert_data_fresh ici : diagnostic historique, données volontairement tronquées.
 
-    stats = backtest_credit_spreads(df=df, params=params, risk_free=_args.risk_free_rate,
-                                    div_yield=_args.dividend_yield, strike_step=_args.strike_step,
-                                    cost_per_spread=_args.cost_per_spread)
+    stats = backtest_credit_spreads(df=df, params=params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
     entries = {int(df.index.get_loc(t["entry_date"])): t for t in stats["trades"]}
     exits = {int(df.index.get_loc(t["exit_date"])): t for t in stats["trades"]
              if t["reason"] != "end_of_data"}
@@ -1306,14 +1305,11 @@ def ploty(df: pd.DataFrame, filepath: str, current_args=None):
     timeframe_name, bars_per_year, seconds_per_bar = detect_timeframe(df)
     p = {**default_params(), **best_params}
 
-    full_stats = backtest_credit_spreads(df=df, params=p, risk_free=_args.risk_free_rate,
-                                         div_yield=_args.dividend_yield, strike_step=_args.strike_step,
-                                         cost_per_spread=_args.cost_per_spread)
+    full_stats = backtest_credit_spreads(df=df, params=p, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
     print(f"📊 Plotting FULL dataset: {len(df)} bars | {df.index[0]} :: {df.index[-1]} | timeframe={timeframe_name}")
     print_stats("Full Dataset (saved model)", full_stats, _args.contract_multiplier)
 
-    plot_test_trades(df, full_stats["trades"], p, ticker=_args.ticker,
-                     timeframe_name=timeframe_name, set_name="Full Dataset")
+    plot_test_trades(df, full_stats["trades"], p, ticker=_args.ticker, timeframe_name=timeframe_name, set_name="Full Dataset")
     return full_stats
 
 
@@ -1507,8 +1503,8 @@ def entry(args):
         realtime(df=data, filepath=args.filepath, current_args=args)
         return None
 
-    elif getattr(args,"verify_parity", False):
-        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True})
+    elif getattr(args, "verify_parity", False):
+        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True, "reduce_n": -getattr(args, "trim_start_n", 6464)})
         data = prepare_df(data)
         if args.clip_n > 0:
             data = data.iloc[0:-args.clip_n].copy()

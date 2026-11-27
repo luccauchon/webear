@@ -18,4 +18,6 @@ if __name__ == "__main__":
 
     base_args = {"optimize": True, "rolling_function": "tscv"}
     results_optimization = entry(args=SimpleNamespace(**(kwargs | base_args)))
-    print(results_optimization)
+
+    base_args = {"verify_parity": True, "filepath": results_optimization["model_path"], "clip_n": 5000}
+    entry(args=SimpleNamespace(**(kwargs | base_args)))
