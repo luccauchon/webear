@@ -1303,7 +1303,7 @@ def ploty(df: pd.DataFrame, filepath: str, current_args=None):
 
     full_stats = backtest_credit_spreads(df=df, params=p, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
     print(f"📊 Plotting FULL dataset: {len(df)} bars | {df.index[0]} :: {df.index[-1]} | timeframe={timeframe_name}")
-    print_stats("Full Dataset (saved model)", full_stats, _args.contract_multiplier)
+    print_stats("Full Dataset (saved model)", full_stats, getattr(_args, "contract_multiplier", 100))
 
     plot_test_trades(df, full_stats["trades"], p, ticker=_args.ticker, timeframe_name=timeframe_name, set_name="Full Dataset")
     return full_stats
