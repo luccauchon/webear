@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SuperTrend Credit-Spread engine -- v2 (unified backtest / realtime / parity / plot)
-=================================================================================
+SuperTrend Credit-Spread engine -- v2 (unified backtest / realtime / parity / plot / staty)
+=========================================================================================
 
 
 """
@@ -891,8 +891,7 @@ def optimization(df: pd.DataFrame, _args):
 # ----------------------------------------------------------------------------
 # Realtime Prediction Function
 # ----------------------------------------------------------------------------
-def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args=None,
-             check_freshness: bool = True, max_stale_bars: float = None):
+def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args=None):
     """
     Prédiction temps réel sur la DERNIÈRE bougie close.
 
@@ -912,9 +911,6 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
       - pas de sortie forcée "end_of_data" sur la dernière bougie ;
       - entrée permise sur la dernière bougie (les données live continuent).
 
-    check_freshness=False : désactive le garde de fraîcheur (REQUIS pour
-    --verify-parity et les simulations --clip-n, où l'historique est
-    volontairement tronqué/décalé). max_stale_bars permet de forcer une tolérance.
     """
     loaded = load_model(filepath)
     if loaded is None:  # fichier absent -> sortie propre (pas de crash d'unpack)
@@ -1167,9 +1163,9 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     - Sortie attendue  : action "exit" (time_exit / opposite_signal), hors
       "end_of_data" (le live ne force pas de sortie sur la dernière bougie).
 
-    Le garde de fraîcheur est désactivé (check_freshness=False) : on teste des
-    préfixes historiques volontairement anciens. Peut être long sur de gros
-    datasets intraday -> augmenter `step`.
+    On teste des préfixes historiques volontairement anciens (pas de garde de
+    fraîcheur dans realtime()). Peut être long sur de gros datasets intraday
+    -> augmenter `step`.
     """
     loaded = load_model(filepath)
     assert loaded is not None
@@ -1205,7 +1201,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     n_exit_mism = 0
     mismatches = []
     for t in range(100, len(df) - 1, max(1, int(step))):
-        r = realtime(df.iloc[:t + 1], filepath, verbose=False, check_freshness=False)
+        r = realtime(df.iloc[:t + 1], filepath, verbose=False)
         n_checked += 1
 
         # --- Entrée : 'enter' OU 'exit' avec 'reenter' ---
@@ -1310,6 +1306,82 @@ def ploty(df: pd.DataFrame, filepath: str, current_args=None):
 
 
 # ----------------------------------------------------------------------------
+# Mode "staty" : win_rate / density par année avec un modèle sauvegardé
+# ----------------------------------------------------------------------------
+def staty(df: pd.DataFrame, filepath: str, current_args=None):
+    """
+    Charge le modèle JSON (--filepath), rejoue le backtest sur le dataset ENTIER
+    avec les paramètres de stratégie ET les hypothèses de marché sauvegardés,
+    puis affiche win_rate / density par année civile (année de l'entry_date).
+
+    Définitions (identiques au global, appliquées par année) :
+      - win_rate(année) = trades gagnants (pnl > 0) / trades entrés dans l'année ;
+      - density(année)  = trades entrés dans l'année / bougies de l'année.
+    """
+    loaded = load_model(filepath)
+    if loaded is None:
+        return None
+    best_params, _args, command_line = loaded
+
+    if current_args is not None:
+        strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
+        for key in strict:
+            got = getattr(_args, key, None)
+            want = getattr(current_args, key, None)
+            if want is not None and got is not None and got != want:
+                raise ValueError(
+                    f"Model/run mismatch on --{key.replace('_', '-')}: "
+                    f"model was trained with {got!r}, current run uses {want!r}. "
+                    f"Refusing to compute stats with a mismatched model."
+                )
+
+    print(f"Command Line: {command_line}")
+
+    df = prepare_df(df)
+    if len(df) < 80:
+        print("Not enough data for stats (< 80 bars).")
+        return None
+
+    p = {**default_params(), **best_params}
+    full_stats = backtest_credit_spreads(df=df, params=p, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    trades = full_stats["trades"]
+
+    # Bougies par année civile + trades groupés par année d'ENTRÉE.
+    bars_by_year = df.groupby(df.index.year).size()
+    trades_by_year = {}
+    for t in trades:
+        trades_by_year.setdefault(int(pd.Timestamp(t["entry_date"]).year), []).append(t)
+
+    yearly = []
+    for year in sorted(bars_by_year.index):
+        year_trades = trades_by_year.get(int(year), [])
+        n = len(year_trades)
+        wins = sum(1 for t in year_trades if t["pnl"] > 0.0)
+        n_bars = int(bars_by_year.loc[year])
+        yearly.append({
+            "year": int(year), "n_bars": n_bars, "n_trades": n, "wins": wins,
+            "win_rate": wins / n if n > 0 else 0.0,
+            "density": n / n_bars if n_bars > 0 else 0.0,
+        })
+
+    total_wins = sum(r["wins"] for r in yearly)
+    print("\n" + "=" * 62)
+    print(f"📅 STATY — WIN RATE / DENSITY PAR ANNÉE ({getattr(_args, 'ticker', '?')})")
+    print("=" * 62)
+    print(f"{'Année':<8}{'Bougies':>9}{'Trades':>8}{'Wins':>6}{'Win Rate':>11}{'Density':>11}")
+    print("-" * 62)
+    for row in yearly:
+        print(f"{row['year']:<8}{row['n_bars']:>9}{row['n_trades']:>8}{row['wins']:>6}"
+              f"{row['win_rate']:>10.2%}{row['density']:>11.2%}")
+    print("-" * 62)
+    print(f"{'ALL':<8}{len(df):>9}{full_stats['n_trades']:>8}{total_wins:>6}"
+          f"{full_stats['win_rate']:>10.2%}{full_stats['density']:>11.2%}")
+    print("=" * 62)
+
+    return {"yearly": yearly, "full_stats": full_stats}
+
+
+# ----------------------------------------------------------------------------
 # Main / charting
 # ----------------------------------------------------------------------------
 def parse_args():
@@ -1349,6 +1421,11 @@ def parse_args():
         action="store_true",
         help="Charge le modèle depuis --filepath, rejoue le backtest sur le dataset ENTIER et affiche tous les trades/signaux (même graphique que le test set après optimisation)."
     )
+    mode_exclusive.add_argument(
+        "--staty",
+        action="store_true",
+        help="Charge le modèle depuis --filepath, rejoue le backtest sur le dataset ENTIER et affiche win_rate / density par année."
+    )
 
     # --- Groupe 2: Paramètres de données ---
     data_group = parser.add_argument_group("Paramètres de données")
@@ -1368,7 +1445,7 @@ def parse_args():
         "--filepath",
         type=str,
         default="best_model.json",
-        help="Chemin vers le fichier JSON du modèle optimisé (chargement en --realtime / --verify-parity / --ploty)."
+        help="Chemin vers le fichier JSON du modèle optimisé (chargement en --realtime / --verify-parity / --ploty / --staty)."
     )
     data_group.add_argument(
         "--clip-n",
@@ -1502,8 +1579,8 @@ def entry(args):
         data = prepare_df(data)
         if args.clip_n > 0:
             data = data.iloc[0:-args.clip_n].copy()
-        realtime(df=data, filepath=args.filepath, current_args=args)
-        return None
+        results_of_realtime = realtime(df=data, filepath=args.filepath, current_args=args)
+        return results_of_realtime
 
     elif getattr(args, "verify_parity", False):
         data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True, "reduce_n": -getattr(args, "trim_start_n", 6464)})
@@ -1522,6 +1599,15 @@ def entry(args):
             data = data.iloc[args.trim_start_n:].copy()
         ploty(df=data, filepath=args.filepath, current_args=args)
         return None
+
+    elif getattr(args,"staty", False):
+        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True})
+        data = prepare_df(data)
+        if args.clip_n > 0:
+            data = data.iloc[0:-args.clip_n].copy()
+        if args.trim_start_n > 0:
+            data = data.iloc[args.trim_start_n:].copy()
+        return staty(df=data, filepath=args.filepath, current_args=args)
 
     elif getattr(args,"default", False):
         # Mode visualisation simple
