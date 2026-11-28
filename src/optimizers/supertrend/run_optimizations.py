@@ -58,7 +58,7 @@ def entry():
     ###########################################################################
     #
     ###########################################################################
-    nb_worker = 8
+    nb_worker = 6
     _g_kwargs = {"dataset_id": "day", "ticker": "^GSPC", "st_multiplier": (2, 2), "dte": (5, 21), "trim_start_n": 6464,
                  "n_optuna_trials": 2000, "train_test_split": 0.9, "n_splits": 5, "rolling_function": "tscv", "min_trades_per_fold": 12, "variance_penalty_factor": 1,
                  "output_dir": "optimization_lot"}
@@ -66,14 +66,14 @@ def entry():
     ###########################################################################
     #
     ###########################################################################
-    _g_kwargs.update({"output_dir": f"optimization_lot_{_g_kwargs['n_optuna_trials']}"})
+    _g_kwargs.update({"output_dir": f"optimization__n_optuna_trials{_g_kwargs['n_optuna_trials']}__train_test_split{_g_kwargs['train_test_split']}"})
     data_from_workers = []
     # Construction des cas à traiter
     use_cases = []
     for _rf in ["walk-forward", "tscv"]:
         for _min_trades_per_fold in [12, 6, 8, 10, 15, 18, 20, 24]:
-            for _st_multiplier in [(2,2), (1,1), (2,3), (2,4)]:
-                for _dte in [(5, 21), ]:
+            for _st_multiplier in [(2,2), (0.5,0.5), (1,1), (2,3), (2,4)]:
+                for _dte in [(5, 21), (20, 20), ]:
                     use_cases.append(_g_kwargs | {"optimize": True, "rolling_function": _rf, "min_trades_per_fold": _min_trades_per_fold, "st_multiplier": _st_multiplier, "dte": _dte})
     # Variables partagées
     use_cases__shared, master_cmd__shared = Queue(), Value("i", 0)

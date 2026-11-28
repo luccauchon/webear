@@ -875,8 +875,9 @@ def optimization(df: pd.DataFrame, _args):
     output_dir = getattr(_args, "output_dir", "super_trend_indicator__models")
     os.makedirs(output_dir, exist_ok=True)
     _str_partname = (f"trainwr{train_stats['win_rate']:.6f}_trainden{train_stats['density']:.6f}_"
-                     f"testwr{test_stats['win_rate']:.6f}_testden{test_stats['density']:.6f}")
-    model_path = os.path.abspath(os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json"))
+                     f"testwr{test_stats['win_rate']:.6f}_testden{test_stats['density']:.6f}_"
+                     f"dte{model_to_save['dte']}_stm{model_to_save['st_multiplier']}")
+    model_path = "\\\\?\\" + os.path.abspath(os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json"))
     with open(model_path, 'w') as f:
         def json_serial(obj):
             if hasattr(obj, 'isoformat'):
