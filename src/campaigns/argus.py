@@ -186,12 +186,15 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, _jjj):
                         all_results_computed.append({v["key_id"]: _payload})
                 if k == "vera":
                     if is_market_open():
-                        min_16h = minutes_jusqua_16h()+1
-                        vera_results = vera_entry_point(args=Namespace(realtime=True, intraday_candle_space=min_16h, ticker=v["ticker"], verbose_print_results=False,
-                                                                       tightness_weight=v["tightness_weight"], n_trials=v["n_trials"], n_split=v["n_split"], ))
-                        assert 1 == len(vera_results["inf_resulting"])  # Realtime
-                        vera_results["inf_resulting"][0].update({"minutes_jusqua_16h": min_16h})
-                        all_results_computed.append({k: vera_results["inf_resulting"][0]})
+                        try:
+                            min_16h = minutes_jusqua_16h()+1
+                            vera_results = vera_entry_point(args=Namespace(realtime=True, intraday_candle_space=min_16h, ticker=v["ticker"], verbose_print_results=False,
+                                                                           tightness_weight=v["tightness_weight"], n_trials=v["n_trials"], n_split=v["n_split"], ))
+                            assert 1 == len(vera_results["inf_resulting"])  # Realtime
+                            vera_results["inf_resulting"][0].update({"minutes_jusqua_16h": min_16h})
+                            all_results_computed.append({k: vera_results["inf_resulting"][0]})
+                        except Exception as eeee:
+                            pass # Trop d'erreurs pour l'instant avec VERA.
                 if k == "gap":
                     gap_results = conditional_gap_persistence_entry(args=Namespace(ticker=v["ticker"], epsilon=0., dataset_id="day", use_realtime_data=True, verbose=False))
                     all_results_computed.append({k: gap_results["tech_info"]})
