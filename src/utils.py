@@ -22,6 +22,7 @@ import shutil
 import calendar
 from datetime import datetime, time as dt_time, timedelta
 from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, date
 
 os_name = platform.system()
 
@@ -1624,9 +1625,6 @@ def is_market_open(current_dt=None):
     est_heure_ouverture = dt_time(9, 30) <= heure_actuelle <= dt_time(16, 0)
 
     return est_jour_semaine and est_heure_ouverture
-
-
-from datetime import datetime, timedelta, date
 
 
 def calcul_jours_trading(start_dt, end_dt):
