@@ -1624,3 +1624,35 @@ def is_market_open(current_dt=None):
     est_heure_ouverture = dt_time(9, 30) <= heure_actuelle <= dt_time(16, 0)
 
     return est_jour_semaine and est_heure_ouverture
+
+
+from datetime import datetime, timedelta, date
+
+
+def calcul_jours_trading(start_dt, end_dt):
+    """Calcule le nombre de jours du lundi au vendredi de manière native.
+    Accepte les objets datetime, date ou les chaînes au format ISO (ex: '2026-03-03').
+    """
+    # Conversion automatique si les entrées sont des chaînes de caractères (str)
+    if isinstance(start_dt, str):
+        start_dt = datetime.fromisoformat(start_dt)
+    if isinstance(end_dt, str):
+        end_dt = datetime.fromisoformat(end_dt)
+
+    # Normalisation en objet date pour s'affranchir des heures/minutes
+    # (Permet de gérer aussi bien les objets date que datetime)
+    if isinstance(start_dt, datetime):
+        start_dt = start_dt.date()
+    if isinstance(end_dt, datetime):
+        end_dt = end_dt.date()
+
+    jours_trading = 0
+    current_date = start_dt
+
+    # Boucle du jour de début (inclus) jusqu'au jour de fin (exclu)
+    while current_date < end_dt:
+        if current_date.weekday() < 5:  # 0=Lundi, 4=Vendredi
+            jours_trading += 1
+        current_date += timedelta(days=1)
+
+    return jours_trading
