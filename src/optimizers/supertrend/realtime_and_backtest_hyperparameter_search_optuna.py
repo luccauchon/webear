@@ -876,7 +876,7 @@ def optimization(df: pd.DataFrame, _args):
     os.makedirs(output_dir, exist_ok=True)
     _str_partname = (f"trainwr{train_stats['win_rate']:.6f}_trainden{train_stats['density']:.6f}_"
                      f"testwr{test_stats['win_rate']:.6f}_testden{test_stats['density']:.6f}_"
-                     f"dte{model_to_save['dte']}_stm{model_to_save['st_multiplier']}")
+                     f"dte{int(model_to_save['dte']):02d}_stm{float(model_to_save['st_multiplier']):09.6f}")
     model_path = "\\\\?\\" + os.path.abspath(os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json"))
     with open(model_path, 'w') as f:
         def json_serial(obj):
@@ -1569,8 +1569,10 @@ def entry(args):
     """
     command_line = f"python " + " ".join(sys.argv)
     args.command_line = command_line
+    trim_start_n = getattr(args, "trim_start_n", 6464)
+    if args.dataset_id != "day": assert 0 == trim_start_n
     if getattr(args, "optimize", False):
-        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "use_fyahoo_if_required": True, "reduce_n": -getattr(args, "trim_start_n", 6464)})
+        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "use_fyahoo_if_required": True, "reduce_n": -trim_start_n})
         data = prepare_df(data)
         results_of_optimization = optimization(df=data, _args=args, )
         return results_of_optimization
@@ -1584,7 +1586,7 @@ def entry(args):
         return results_of_realtime
 
     elif getattr(args, "verify_parity", False):
-        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True, "reduce_n": -getattr(args, "trim_start_n", 6464)})
+        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True, "reduce_n": -trim_start_n})
         data = prepare_df(data)
         if args.clip_n > 0:
             data = data.iloc[0:-args.clip_n].copy()
