@@ -377,7 +377,7 @@ def load_model(filepath: str):
     args = types.SimpleNamespace(**model["args"])
     known = set(default_params())
     params = {k: v for k, v in model.items() if k in known}
-    return params, args, model["command_line"]
+    return params, args, model["command_line"], model
 
 
 def backtest_credit_spreads(df: pd.DataFrame, params: dict, risk_free: float, div_yield: float, strike_step: float, cost_per_spread: float) -> dict:
@@ -916,7 +916,7 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
     loaded = load_model(filepath)
     if loaded is None:  # fichier absent -> sortie propre (pas de crash d'unpack)
         return None
-    best_params, _args, command_line = loaded
+    best_params, _args, command_line, _ = loaded
 
     if current_args is not None:
         strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
@@ -1170,7 +1170,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     """
     loaded = load_model(filepath)
     assert loaded is not None
-    params, _args, command_line = loaded
+    params, _args, command_line, _ = loaded
 
     if current_args is not None:
         strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
@@ -1274,7 +1274,7 @@ def ploty(df: pd.DataFrame, filepath: str, current_args=None):
     loaded = load_model(filepath)
     if loaded is None:
         return None
-    best_params, _args, command_line = loaded
+    best_params, _args, command_line, _ = loaded
 
     if current_args is not None:
         strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
@@ -1322,7 +1322,7 @@ def staty(df: pd.DataFrame, filepath: str, current_args=None):
     loaded = load_model(filepath)
     if loaded is None:
         return None
-    best_params, _args, command_line = loaded
+    best_params, _args, command_line, _ = loaded
 
     if current_args is not None:
         strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
