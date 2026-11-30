@@ -67,10 +67,6 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, _jjj):
                 break
         time.sleep(0.333)
 
-    def taille_objet(obj):
-        if hasattr(obj, "memory_usage"):  # Pour les DataFrames / Series pandas
-            return obj.memory_usage(deep=True).sum()
-        return sys.getsizeof(obj)
     # Traitement des requêtes
     request_batch_size, cache_disque = 1, dc.Cache(f"./cache_argus_wx", size_limit=1 * 1024 ** 3, eviction_policy="least-recently-used")
     while True:
@@ -215,7 +211,7 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, _jjj):
                             except Exception as eeee:
                                 print(eeee)
                                 traceback.print_exc()
-                        quant_morning_beta_miner(args=Namespace(realtime=False, ticker=v["ticker"], st1="", st2="", et1="", et2="", seuil_pos="", models_dir="",
+                        quant_morning_beta_miner(args=Namespace(realtime=False, ticker=v["ticker"], st1="", st2="", et1="", et2="", seuil_pos="", models_dir="", nb_worker=v["nb_worker"],
                                                                 extract_experiences_configuration=v["models_dir"]))
                     else:
                         # Trouver la valeur maximale strictement inférieure à 'maintenant'
@@ -443,7 +439,7 @@ def entry():
             #######################################################################
             def quarter_year_h80_h240():
                 _bloc, _bloc_length = "", (console_length // 7, console_length // 7)
-                dates, ee = [], 0
+                dates, ee, _bloc_result = [], 0, ""
                 for hquarter_data, h80_data, hyear_data, h240_data in zip(trier_par_prix_decroissant(info["hquarter_up"])[:info['max_horizontal_lines']],
                                                                           trier_par_prix_decroissant(info["h80_up"])[:info['max_horizontal_lines']],
                                                                           trier_par_prix_decroissant(info["hyear_up"])[:info['max_horizontal_lines']],
@@ -475,9 +471,10 @@ def entry():
                     texte_l1_c4 = f"{determine_color(actual_price=actual_close, limit_price=limit_price, dte="h240", situation="upper")}{texte_l1_c4}{reset}"
 
                     _bloc += f"  {texte_l1_c1}{' '*(int(console_length//10)-5)}{texte_l1_c2}{' '*(int(console_length//5)-7)}{texte_l1_c3}{' '*(int(console_length//11)-3)}{texte_l1_c4}{saut_ligne if ee < info['max_horizontal_lines'] else ''}"
-                _bloc_result  = f" QUARTER {fleche_haut}({dates[0]}){' '*int(console_length//18)}H80 {fleche_haut}({dates[1]}){' '*(int(console_length//6)-3)}"
-                _bloc_result += f" YEAR {fleche_haut}({dates[2]}){' ' * (int(console_length // 18)+3)}H240 {fleche_haut}({dates[3]}){' ' * int(console_length // 6)}"
-                _bloc_result += saut_ligne + _bloc
+                if len(dates) > 3:
+                    _bloc_result  = f" QUARTER {fleche_haut}({dates[0]}){' '*int(console_length//18)}H80 {fleche_haut}({dates[1]}){' '*(int(console_length//6)-3)}"
+                    _bloc_result += f" YEAR {fleche_haut}({dates[2]}){' ' * (int(console_length // 18)+3)}H240 {fleche_haut}({dates[3]}){' ' * int(console_length // 6)}"
+                    _bloc_result += saut_ligne + _bloc
                 return _bloc_result
 
             #######################################################################
@@ -1111,7 +1108,8 @@ def entry():
             scheduler.add_job(request_for_quant, 'cron',day_of_week='mon-fri', hour='10-14', minute='*/5',kwargs=_tmp_kwargs)
             scheduler.add_job(request_for_quant, 'cron',day_of_week='mon-fri', hour='15', minute='0,5,10,15,20,25,30',kwargs=_tmp_kwargs)
             scheduler.add_job(request_for_quant, 'date', kwargs=_tmp_kwargs)
-        scheduler.add_job(request_for_quant, 'cron', day_of_week='mon-thu', hour=23, minute=0, kwargs={**quant__kwargs} | {"compute_win_rate": True})
+        scheduler.add_job(request_for_quant, 'cron', day_of_week='mon-thu', hour=23, minute=0, kwargs={**quant__kwargs} | {"compute_win_rate": True, "nb_worker": 4})
+        # scheduler.add_job(request_for_quant, 'date', kwargs={**quant__kwargs} | {"compute_win_rate": True, "nb_worker": 4})
     if starter_auth["quant"]: setup_quant()
 
     ###########################################################################
