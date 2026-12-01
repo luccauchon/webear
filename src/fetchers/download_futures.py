@@ -189,7 +189,7 @@ def get_spx_futures(years, interval):
 
 def dump_spx_futures_to_disk(output_dir=r"D:\Finance\data\futures"):
     _today = pd.Timestamp.now().date()
-    print(f"Running the extraction for Futures @minutes for  {_today}")
+    print(f"Running the extraction for Futures @hour for  {_today}")
     df_merged = get_spx_futures(years=2,interval='1h')
     # Get current date in YYYY_MM_DD format
     current_date = datetime.now().strftime("%Y_%m_%d")
