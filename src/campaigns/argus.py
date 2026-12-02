@@ -231,8 +231,9 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, _jjj):
                                     cache[key_for_quant_request] = (strike_price, tmp_lst)
                             all_results_computed.append({k: (str(int(strike_price)), tmp_lst)})
                         else:
-                            strike_price, tmp_lst = _payload
-                            all_results_computed.append({k: (str(int(strike_price)), tmp_lst)})
+                            if is_market_open():
+                                strike_price, tmp_lst = _payload
+                                all_results_computed.append({k: (str(int(strike_price)), tmp_lst)})
                 if k == "cleaner":
                     gc.collect()
                     # Récupérer l'identifiant du processus actuel
@@ -497,7 +498,8 @@ def entry():
                     texte_l1_c2 = f"{determine_color(actual_price=actual_close, limit_price=limit_price, dte="h20", situation="upper")}{texte_l1_c2}{reset}"
 
                     bloc_monthH20 += make_bloc_line(texte_l1_c1, texte_l1_c2)
-                bloc_monthH20 = f"{_12char_indent}{' ' * int(bloc_monthH20_length[0]//2)}MONTH {fleche_haut}({dates[0]}){_24char_indent}{' ' * int(bloc_monthH20_length[1] // 3 - 2)}H20 {fleche_haut}({dates[1]}){' ' * (int(bloc_monthH20_length[1]//2) - 3)}" +saut_ligne+ bloc_monthH20
+                if len(dates) > 1:
+                    bloc_monthH20 = f"{_12char_indent}{' ' * int(bloc_monthH20_length[0]//2)}MONTH {fleche_haut}({dates[0]}){_24char_indent}{' ' * int(bloc_monthH20_length[1] // 3 - 2)}H20 {fleche_haut}({dates[1]}){' ' * (int(bloc_monthH20_length[1]//2) - 3)}" +saut_ligne+ bloc_monthH20
                 return bloc_monthH20
 
             #######################################################################
@@ -520,7 +522,8 @@ def entry():
                     texte_l1_c2 = f"{determine_color(actual_price=actual_close, limit_price=limit_price, dte="h15", situation="upper")}{texte_l1_c2}{reset}"
 
                     bloc_H10H15 += make_bloc_line(texte_l1_c1, texte_l1_c2)
-                bloc_H10H15 = f"{_12char_indent}{' ' * int(bloc_H10H15_length[0] // 2)}H10 {fleche_haut}({dates[0]}){_24char_indent}{' ' * int(bloc_H10H15_length[1] // 3)}H15 {fleche_haut}({dates[1]}){' ' * (int(bloc_H10H15_length[1] // 2) - 3)}" + saut_ligne + bloc_H10H15
+                if len(dates) > 1:
+                    bloc_H10H15 = f"{_12char_indent}{' ' * int(bloc_H10H15_length[0] // 2)}H10 {fleche_haut}({dates[0]}){_24char_indent}{' ' * int(bloc_H10H15_length[1] // 3)}H15 {fleche_haut}({dates[1]}){' ' * (int(bloc_H10H15_length[1] // 2) - 3)}" + saut_ligne + bloc_H10H15
                 return bloc_H10H15
 
             #######################################################################
@@ -570,8 +573,9 @@ def entry():
                     # C1 + C2 + C3
                     bloc_weekH5 += make_bloc_line_3(texte_l1_c1, texte_l1_c2, texte_l1_c3, True if ee < info['max_horizontal_lines_week_h5'] else False)
                 qtrend_info = f"{rouge_clair}{fleche_bas_pleine}{reset}=call credit spread  {vert}{fleche_haut_pleine}{reset}=put credit spread" if info["display_qtrend_info"] else ""
-                bloc_weekH5 = (f"{_12char_indent}{' ' * int(bloc_weekH5_length[0] // 2)}WEEK {fleche_haut}({dates[0]}){_24char_indent}{' ' * int(bloc_weekH5_length[1] // 3 - 1)}H5 {fleche_haut}({dates[1]}){' ' * (int(bloc_weekH5_length[1] // 2)-4)}" +
-                               f"QTREND (@{info['quant_meta_info']['timestamp']}) {qtrend_info}" + saut_ligne + bloc_weekH5)
+                if len(dates) > 1:
+                    bloc_weekH5 = (f"{_12char_indent}{' ' * int(bloc_weekH5_length[0] // 2)}WEEK {fleche_haut}({dates[0]}){_24char_indent}{' ' * int(bloc_weekH5_length[1] // 3 - 1)}H5 {fleche_haut}({dates[1]}){' ' * (int(bloc_weekH5_length[1] // 2)-4)}" +
+                                   f"QTREND (@{info['quant_meta_info']['timestamp']}) {qtrend_info}" + saut_ligne + bloc_weekH5)
                 return bloc_weekH5
 
             return quarter_year_h80_h240() + saut_ligne + month_h20() + saut_ligne + h10_h15() + saut_ligne + week_h5_qtrend()
@@ -614,9 +618,11 @@ def entry():
                     texte_l1_c4 = f"{determine_color(actual_price=actual_close, limit_price=limit_price, dte="h240", situation="lower")}{texte_l1_c4}{reset}"
 
                     _bloc += f"  {texte_l1_c1}{' ' * (int(console_length // 10)-5)}{texte_l1_c2}{' ' * (int(console_length // 5)-7)}{texte_l1_c3}{' ' * (int(console_length // 11)-6)}{texte_l1_c4}{saut_ligne if ee < info['max_horizontal_lines'] else ''}"
-                _bloc_result = f" QUARTER {fleche_bas}({dates[0]}){' ' * int(console_length // 18)}H80 {fleche_bas}({dates[1]}){' ' * (int(console_length // 6)-3)}"
-                _bloc_result += f" YEAR {fleche_bas}({dates[2]}){' ' * (int(console_length // 18))}H240 {fleche_bas}({dates[3]}){' ' * int(console_length // 6)}"
-                _bloc_result += saut_ligne + _bloc
+                _bloc_result = ""
+                if len(dates)> 3:
+                    _bloc_result = f" QUARTER {fleche_bas}({dates[0]}){' ' * int(console_length // 18)}H80 {fleche_bas}({dates[1]}){' ' * (int(console_length // 6)-3)}"
+                    _bloc_result += f" YEAR {fleche_bas}({dates[2]}){' ' * (int(console_length // 18))}H240 {fleche_bas}({dates[3]}){' ' * int(console_length // 6)}"
+                    _bloc_result += saut_ligne + _bloc
                 return _bloc_result
 
             #######################################################################
@@ -656,9 +662,10 @@ def entry():
                     texte_l1_c4 = f"{determine_color(actual_price=actual_close, limit_price=limit_price, dte="h2", situation="upper")}{texte_l1_c4}{reset}"
 
                     bloc_weekH5 += make_bloc_line_4(texte_l1_c1, texte_l1_c2, texte_l1_c3, texte_l1_c4)
-                bloc_weekH5 = (f"{_12char_indent}{' ' * int(bloc_weekH5_length[0] // 2)}WEEK {fleche_bas}({dates[0]}){_24char_indent}{' ' * int(bloc_weekH5_length[1] // 3 - 1)}"
-                               f"H5 {fleche_bas}({dates[1]}){' ' * (int(bloc_weekH5_length[1] // 2) - 2)}{_10char_indent}"
-                               f"{' '*5}H2 {fleche_bas}|{fleche_haut} H2 ({dates[2]})") + saut_ligne + bloc_weekH5
+                if len(dates) > 2:
+                    bloc_weekH5 = (f"{_12char_indent}{' ' * int(bloc_weekH5_length[0] // 2)}WEEK {fleche_bas}({dates[0]}){_24char_indent}{' ' * int(bloc_weekH5_length[1] // 3 - 1)}"
+                                   f"H5 {fleche_bas}({dates[1]}){' ' * (int(bloc_weekH5_length[1] // 2) - 2)}{_10char_indent}"
+                                   f"{' '*5}H2 {fleche_bas}|{fleche_haut} H2 ({dates[2]})") + saut_ligne + bloc_weekH5
                 return bloc_weekH5
 
             #######################################################################
@@ -681,7 +688,8 @@ def entry():
                     texte_l1_c2 = f"{determine_color(actual_price=actual_close, limit_price=limit_price, dte="h15", situation="lower")}{texte_l1_c2}{reset}"
 
                     bloc_H10H15 += make_bloc_line(texte_l1_c1, texte_l1_c2)
-                bloc_H10H15 = f"{_12char_indent}{' ' * int(bloc_H10H15_length[0] // 2)}H10 {fleche_bas}({dates[0]}){_24char_indent}{' ' * int(bloc_H10H15_length[1] // 3)}H15 {fleche_bas}({dates[1]}){' ' * (int(bloc_H10H15_length[1] // 2) - 3)}" + saut_ligne + bloc_H10H15
+                if len(dates) > 1:
+                    bloc_H10H15 = f"{_12char_indent}{' ' * int(bloc_H10H15_length[0] // 2)}H10 {fleche_bas}({dates[0]}){_24char_indent}{' ' * int(bloc_H10H15_length[1] // 3)}H15 {fleche_bas}({dates[1]}){' ' * (int(bloc_H10H15_length[1] // 2) - 3)}" + saut_ligne + bloc_H10H15
                 return bloc_H10H15
 
             #######################################################################
@@ -705,7 +713,8 @@ def entry():
                     texte_l1_c2 = f"{determine_color(actual_price=actual_close, limit_price=limit_price, dte="h20", situation="lower")}{texte_l1_c2}{reset}"
 
                     bloc_monthH20 += make_bloc_line(texte_l1_c1, texte_l1_c2, True if ee < info['max_horizontal_lines'] else False)
-                bloc_monthH20 = f"{_12char_indent}{' ' * int(bloc_monthH20_length[0] // 2)}MONTH {fleche_bas}({dates[0]}){_24char_indent}{' ' * int(bloc_monthH20_length[1] // 3 - 2)}H20 {fleche_bas}({dates[1]}){' ' * (int(bloc_monthH20_length[1] // 2) - 3)}" + saut_ligne + bloc_monthH20
+                if len(dates) > 1:
+                    bloc_monthH20 = f"{_12char_indent}{' ' * int(bloc_monthH20_length[0] // 2)}MONTH {fleche_bas}({dates[0]}){_24char_indent}{' ' * int(bloc_monthH20_length[1] // 3 - 2)}H20 {fleche_bas}({dates[1]}){' ' * (int(bloc_monthH20_length[1] // 2) - 3)}" + saut_ligne + bloc_monthH20
                 return bloc_monthH20
 
             return week_h5_h2() + saut_ligne + h10_h15() + saut_ligne + month_h20() + saut_ligne + quarter_year_h80_h240()
@@ -1302,19 +1311,19 @@ def entry():
                     for k2, v2 in v.items():
                         argus__information_displayed[k2] = f"{v2:.0f}"
                 if k in ["hyear","h240","hquarter","h80","h20", "hmonth", "h15", "h10", "h5", "hweek", "h0", "h2"]:
-                    argus__information_displayed[f"{k}_down"] = []
-                    argus__information_displayed[f"{k}_up"] = []
                     if k in ["h240", "h80", "h20", "h15", "h10", "h5", "h2"]: dte_date = get_next_step(datetime.now(), "day", int(k[1:]) - 1).strftime('%Y-%m-%d')
                     if k == "h0": dte_date = datetime.now().strftime('%Y-%m-%d')
                     if k == "hyear": dte_date = get_year_range(datetime.now())[1].strftime('%Y-%m-%d')
                     if k == "hquarter": dte_date = get_quarter_range(datetime.now())[1].strftime('%Y-%m-%d')
                     if k == "hmonth": dte_date = get_month_range(datetime.now())[1].strftime('%Y-%m-%d')
                     if k == "hweek": dte_date = get_week_range(datetime.now())[1].strftime('%Y-%m-%d')
-                    #print(f"{dte_date}   {k} :: {v}\n\n\n")
-                    for a_dict in v['low']: argus__information_displayed[f"{k}_down"].append({"price": a_dict['predicted_low'], "proba": float(a_dict['probability_predicted_low'])/100., "date": dte_date})
-                    while len(argus__information_displayed[f"{k}_down"]) < argus__information_displayed["max_horizontal_lines"]: argus__information_displayed[f"{k}_down"].append({"price": 1, "proba": 0, "date": dte_date})
-                    for a_dict in v['high']: argus__information_displayed[f"{k}_up"].append({"price": a_dict['predicted_high'], "proba": float(a_dict['probability_predicted_high'])/100., "date": dte_date})
-                    while len(argus__information_displayed[f"{k}_up"]) < argus__information_displayed["max_horizontal_lines"]: argus__information_displayed[f"{k}_up"].append({"price": 99999, "proba": 0, "date": dte_date})
+                    if v is not None:
+                        argus__information_displayed[f"{k}_down"] = []
+                        argus__information_displayed[f"{k}_up"] = []
+                        for a_dict in v['low']: argus__information_displayed[f"{k}_down"].append({"price": a_dict['predicted_low'], "proba": float(a_dict['probability_predicted_low'])/100., "date": dte_date})
+                        while len(argus__information_displayed[f"{k}_down"]) < argus__information_displayed["max_horizontal_lines"]: argus__information_displayed[f"{k}_down"].append({"price": 1, "proba": 0, "date": dte_date})
+                        for a_dict in v['high']: argus__information_displayed[f"{k}_up"].append({"price": a_dict['predicted_high'], "proba": float(a_dict['probability_predicted_high'])/100., "date": dte_date})
+                        while len(argus__information_displayed[f"{k}_up"]) < argus__information_displayed["max_horizontal_lines"]: argus__information_displayed[f"{k}_up"].append({"price": 99999, "proba": 0, "date": dte_date})
                 if k == "vera":
                     argus__information_displayed["vera"] = v
                 if k == "gap":
@@ -1386,6 +1395,7 @@ def entry():
                 except Exception as eeee:
                     print(eeee)
                     traceback.print_exc()
+
 
 if __name__ == "__main__":
     freeze_support()
