@@ -5,11 +5,12 @@ $scriptPython1 = ".\quant_morning_alpha_miner.py"
 $scriptPython2 = ".\quant_morning_beta_miner_realtime_and_backtesting.py"
 
 # Paramètres fixes du script
-$workers = 12
+$workers = 4
 $featureDim = 14
-$nsplit = 0.8
+$nsplit = 0.7
 $et1 = "15:59"
-$outputDir = "quant\miner1__credit_spread_7w_2x_fast"
+$outputDir = "quant\miner1__credit_spread_7w_2x_fast_vwap"
+$target_def = "last_morning_vwap_as_level"
 
 # Variables d'environnement
 $env:Q__DISPLAY_RATE = 1000
@@ -32,7 +33,7 @@ Set-Location $scriptPath
 foreach ($etGtOpen in $listeEtGtOpen) {
     foreach ($st2 in $listeSt2) {
         foreach ($seuil in $listeSeuil) {
-            python $scriptPython1 --n-split $nsplit --nb-worker $workers --limit-feature-dim $featureDim --seuil-pos $seuil --et-gt-open $etGtOpen --st2 $st2 --et1 $et1 --output-dir $outputDir
+            python $scriptPython1 --target-definition $target_def --n-split $nsplit --nb-worker $workers --limit-feature-dim $featureDim --seuil-pos $seuil --et-gt-open $etGtOpen --st2 $st2 --et1 $et1 --output-dir $outputDir
 
             # 2. Accumulation des valeurs pour le second script
             $argsEt1 += $et1
