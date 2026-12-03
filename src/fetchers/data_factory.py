@@ -13,6 +13,7 @@ from fetchers.serialize_fyahoo import realtime as fyahoo_realtime
 import yfinance as yf
 from datetime import datetime, timedelta
 import copy
+import joblib
 
 
 def _build_cols_dict(ticker):
@@ -169,7 +170,6 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
     _filter_per_day = _args.get("filter_per_day", [])
     _flatten_multi_index = _args.get("flatten_multi_index", False)
     _remove_multi_index = _args.get("remove_multi_index", False)
-    _use_fyahoo_if_required = _args.get("use_fyahoo_if_required", False)
     _meta_info, df_main, df_vix = "", None, None
     if _proxy_spx:  # Préséance sur realtime
         assert _ticker in ["^GSPC"]
@@ -263,18 +263,18 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
             if _dataset_id.startswith("intraday"):
                 assert _ticker in ["^GSPC", "SPY"]
                 _n_minutes = get_dataset_timeframe(_dataset_id)
-                if _use_fyahoo_if_required and 60==_n_minutes:
-                    assert not _get_vix
-                    df_main = yf.download("^GSPC",  period="2y", interval="1h", auto_adjust=False, progress=False)
-                    df_main.index = df_main.index.tz_convert('US/Eastern')
-                else:
-                    df_main = get_1_minute_df(verbose=False, SPX=_ticker in ["^GSPC"], SPY=_ticker in ["SPY"], NDX=False, VIX=False)
+                df_main = get_1_minute_df(verbose=False, SPX=_ticker in ["^GSPC"], SPY=_ticker in ["SPY"], NDX=False, VIX=False)
+                if _n_minutes > 1:
+                    df_main = resample_candles_enhanced(df=df_main, n_minutes=_n_minutes, ticker=_ticker)
+                if _get_vix:
+                    df_vix = get_1_minute_df(verbose=False, SPX=False, SPY=False, VIX=True)
                     if _n_minutes > 1:
-                        df_main = resample_candles_enhanced(df=df_main, n_minutes=_n_minutes, ticker=_ticker)
-                    if _get_vix:
-                        df_vix = get_1_minute_df(verbose=False, SPX=False, SPY=False, VIX=True)
-                        if _n_minutes > 1:
-                            df_vix = resample_candles(df=df_vix, n_minutes=_n_minutes, ticker="^VIX")
+                        df_vix = resample_candles(df=df_vix, n_minutes=_n_minutes, ticker="^VIX")
+            elif _dataset_id.startswith("tradingview"):
+                _n_minutes = get_dataset_timeframe(_dataset_id)
+                assert 1 == _n_minutes
+                df_main = joblib.load(r"D:\Finance\data\tradingview\joblib\mes_df_fusionne.joblib")
+                assert not _get_vix
             else:
                 if _dataset_id not in DATASET_AVAILABLE:
                     # Style: day_heikinashi or day_2B or extraday-...
