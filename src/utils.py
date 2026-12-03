@@ -1379,6 +1379,13 @@ def get_dataset_timeframe(_dataset_id):
             except:
                 _n_days = int(re.search(r'\d+', _dataset_id.split("-")[1]).group())
                 return _n_days
+        elif _dataset_id.startswith("tradingview"):
+            try:
+                _n_days = int(re.search(r'\d+', _dataset_id.split("_")[1]).group())
+                return _n_days
+            except:
+                _n_days = int(re.search(r'\d+', _dataset_id.split("-")[1]).group())
+                return _n_days
         return None
     except:
         return None
@@ -1654,3 +1661,20 @@ def calcul_jours_trading(start_dt, end_dt):
         current_date += timedelta(days=1)
 
     return jours_trading
+
+
+def minutes_jusqua_16h_inter_jour():
+    maintenant = datetime.now()
+
+    # On définit la cible à 16h00 aujourd'hui
+    cible = maintenant.replace(hour=16, minute=0, second=0, microsecond=0)
+
+    # Si 16h est déjà passé aujourd'hui, on passe à 16h demain
+    if maintenant >= cible:
+        cible += timedelta(days=1)
+
+    # Calcul de la différence
+    difference = cible - maintenant
+
+    # Retourne le total en minutes (arrondi à l'entier inférieur)
+    return int(difference.total_seconds() / 60)
