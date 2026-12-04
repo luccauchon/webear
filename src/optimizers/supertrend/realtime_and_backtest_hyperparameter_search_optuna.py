@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-SuperTrend Credit-Spread engine -- v2 (unified backtest / realtime / parity / plot / staty)
+SuperTrend Credit-Spread engine -- v3
+(unified backtest / realtime / parity / plot / staty + min-trend constrained optimization)
 =========================================================================================
 
-
+Nouveauté v3 : méthode d'optimisation "min-trend" (--rolling-function min-trend)
+  - --min-trend-bars N : longueur minimale d'une tendance (en barres, bull ou bear).
+    Filtre de confirmation CAUSAL : un flip SuperTrend n'est accepté qu'après N barres
+    consécutives dans la nouvelle direction => toute tendance acceptée dure >= N barres
+    (élimine les tendances parasites de 2 jours, aux entrées ET aux sorties).
+  - Contrainte statistique dure pendant l'optimisation sur les tendances BRUTES :
+    médiane >= N barres ET fraction de tendances courtes <= --max-short-trend-frac.
+  - min_trend_bars = 0 (défaut) => comportement STRICTEMENT identique à la v2
+    (les anciens modèles JSON restent compatibles).
 """
 try:
     from version import sys__name, sys__version
@@ -28,6 +37,7 @@ from fetchers.data_factory import factory_load_data
 import plotly.graph_objects as go
 from datetime import datetime
 import sys
+
 try:
     import optuna
 
@@ -39,6 +49,9 @@ try:
     from sklearn.model_selection import TimeSeriesSplit
 except ImportError:
     raise ImportError("scikit-learn is required for TSCV. Run: pip install scikit-learn")
+
+# Nombre minimum de tendances brutes complètes pour que la contrainte min-trend soit jugeable.
+MIN_TRENDS_FOR_CONSTRAINT = 5
 
 
 # ----------------------------------------------------------------------------
@@ -205,6 +218,129 @@ def supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> p
 
 
 # ----------------------------------------------------------------------------
+# NEW v3 : confirmation causale des tendances + statistiques de longueur
+# ----------------------------------------------------------------------------
+def confirm_trend_direction(direction: np.ndarray, min_trend_bars: int) -> dict:
+    """
+    Machine à états STRICTEMENT CAUSALE (aucun lookahead) :
+      - un flip brut n'est ACCEPTÉ qu'après `min_trend_bars` barres consécutives
+        dans la nouvelle direction (confirmation au close de la N-ième barre) ;
+      - les flips parasites (run brut < N barres) sont ignorés : la tendance
+        acceptée continue.
+
+    GARANTIE : deux acceptations consécutives nécessitent deux runs bruts
+    disjoints de N barres => toute tendance acceptée complète dure >= N barres.
+
+    min_trend_bars <= 1 => direction confirmée == direction brute (mode v2).
+
+    Retourne des arrays alignés sur l'index d'entrée :
+      direction : direction acceptée (0 tant qu'aucune tendance confirmée)
+      age       : barres écoulées depuis le début du run brut qui a déclenché
+                  la confirmation (= N à la barre de confirmation, croît ensuite)
+      candidate : direction brute en cours de confirmation (0 si aucune)
+      count     : nb de barres consécutives du candidat (compteur vers N)
+    """
+    direction = np.asarray(direction, dtype=int)
+    n = len(direction)
+    out_dir = np.zeros(n, dtype=int)
+    out_age = np.zeros(n, dtype=int)
+    out_cand = np.zeros(n, dtype=int)
+    out_cnt = np.zeros(n, dtype=int)
+    min_bars = max(1, int(min_trend_bars))
+    cur = 0; cand = 0; cnt = 0; age = 0
+    for i in range(n):
+        d = int(direction[i])
+        if d == 0:
+            cand = 0; cnt = 0
+        elif d == cur:
+            cand = 0; cnt = 0
+            age += 1
+        else:
+            if d == cand:
+                cnt += 1
+            else:
+                cand = d; cnt = 1
+            if cnt >= min_bars:
+                cur = d; age = cnt; cand = 0; cnt = 0
+            else:
+                age += 1
+        out_dir[i] = cur
+        out_age[i] = age if cur != 0 else 0
+        out_cand[i] = cand
+        out_cnt[i] = cnt
+    return {"direction": out_dir, "age": out_age, "candidate": out_cand, "count": out_cnt}
+
+
+def completed_trend_lengths(direction: np.ndarray) -> list:
+    """
+    Longueurs (en barres) des tendances COMPLÈTES : runs de direction constante
+    non-nulle, en excluant le premier run (censuré à gauche : la tendance a pu
+    commencer avant les données) et le dernier (censuré à droite : encore en cours).
+    """
+    d = np.asarray(direction, dtype=int)
+    if len(d) == 0 or not (d != 0).any():
+        return []
+    idx = np.flatnonzero(np.diff(d) != 0) + 1
+    starts = np.concatenate(([0], idx))
+    ends = np.concatenate((idx - 1, [len(d) - 1]))
+    runs = [(int(s), int(e)) for s, e in zip(starts, ends) if d[s] != 0]
+    runs = runs[1:-1] if len(runs) > 2 else []
+    return [e - s + 1 for s, e in runs]
+
+
+def compute_trend_stats(direction: np.ndarray, min_trend_bars: int) -> dict:
+    """Statistiques de longueur des tendances complètes vs seuil min_trend_bars."""
+    lengths = completed_trend_lengths(direction)
+    n = len(lengths)
+    if n == 0:
+        return {"n_trends": 0, "min_len": 0, "p25_len": 0.0, "median_len": 0.0,
+                "mean_len": 0.0, "max_len": 0, "n_short": 0, "short_frac": 0.0}
+    arr = np.asarray(lengths, dtype=float)
+    thr = max(1, int(min_trend_bars))
+    n_short = int((arr < thr).sum())
+    return {"n_trends": n, "min_len": int(arr.min()), "p25_len": float(np.percentile(arr, 25)),
+            "median_len": float(np.median(arr)), "mean_len": float(arr.mean()),
+            "max_len": int(arr.max()), "n_short": n_short, "short_frac": n_short / n}
+
+
+def trend_constraint_ok(stats: dict, min_trend_bars: int, max_short_frac: float) -> tuple:
+    """
+    Contrainte DURE de la méthode min-trend (sur les tendances BRUTES complètes) :
+      1) au moins MIN_TRENDS_FOR_CONSTRAINT tendances complètes (jugeable) ;
+      2) médiane des longueurs >= min_trend_bars ;
+      3) fraction de tendances < min_trend_bars <= max_short_frac.
+    Retourne (ok, raison_du_rejet).
+    """
+    if stats["n_trends"] < MIN_TRENDS_FOR_CONSTRAINT:
+        return False, f"only {stats['n_trends']} completed trends (< {MIN_TRENDS_FOR_CONSTRAINT})"
+    if stats["median_len"] < float(min_trend_bars):
+        return False, f"median trend {stats['median_len']:.1f} < {min_trend_bars} bars"
+    if stats["short_frac"] > float(max_short_frac):
+        return False, f"short-trend fraction {stats['short_frac']:.2%} > {max_short_frac:.2%}"
+    return True, "ok"
+
+
+def print_trend_stats(title: str, direction: np.ndarray, min_trend_bars: int, max_short_frac: float = None) -> dict:
+    """Affiche un tableau compact des longueurs de tendances + verdict si demandé."""
+    stats = compute_trend_stats(direction, min_trend_bars)
+    print("\n" + "=" * 80)
+    print(f"📏 {title}")
+    print("=" * 80)
+    if stats["n_trends"] == 0:
+        print("  Aucune tendance complète mesurable.")
+        return stats
+    print(f"  completed trends : {stats['n_trends']}")
+    print(f"  length (bars)    : min={stats['min_len']}  p25={stats['p25_len']:.1f}  "
+          f"median={stats['median_len']:.1f}  mean={stats['mean_len']:.2f}  max={stats['max_len']}")
+    if int(min_trend_bars) > 1:
+        print(f"  short (< {int(min_trend_bars)} bars) : {stats['n_short']} / {stats['n_trends']} ({stats['short_frac']:.2%})")
+        if max_short_frac is not None:
+            ok, reason = trend_constraint_ok(stats, min_trend_bars, max_short_frac)
+            print(f"  contrainte min-trend : {'✅ PASS' if ok else '❌ REJECT — ' + reason}")
+    return stats
+
+
+# ----------------------------------------------------------------------------
 # Parameter configuration (Rationalized for Generalizability)
 # ----------------------------------------------------------------------------
 def default_params() -> dict:
@@ -216,6 +352,8 @@ def default_params() -> dict:
         "rsi_period": 14, "bull_rsi_min": 35.0, "bull_rsi_max": 70.0,
         "bear_rsi_min": 30.0, "bear_rsi_max": 65.0, "use_vol_filter": False,
         "vol_rank_min": 0.20, "vol_rank_max": 0.80,
+        # v3 : contrainte UTILISATEUR (non optimisée par Optuna). 0/1 = désactivé.
+        "min_trend_bars": 0,
     }
 
 
@@ -256,6 +394,7 @@ def suggest_params(trial: "optuna.Trial", _args) -> dict:
         "bull_rsi_max": bull_rsi_max, "bear_rsi_min": bear_rsi_min,
         "bear_rsi_max": bear_rsi_max, "use_vol_filter": use_vol_filter,
         "vol_rank_min": vol_rank_min, "vol_rank_max": vol_rank_max,
+        # min_trend_bars n'est PAS suggéré : c'est une contrainte fixée par l'utilisateur.
     }
 
 
@@ -288,6 +427,20 @@ def build_backtest_frame(df: pd.DataFrame, params: dict, bars_per_year: float = 
     direction = out["Direction"]
     raw_bull_flip = (direction == 1) & (direction.shift(1) == -1)
     raw_bear_flip = (direction == -1) & (direction.shift(1) == 1)
+    out["raw_bull_flip"] = raw_bull_flip.fillna(False).astype(bool)
+    out["raw_bear_flip"] = raw_bear_flip.fillna(False).astype(bool)
+
+    # --- v3 : signaux de trading = flips CONFIRMÉS (ou bruts si min_trend_bars <= 1).
+    # Source UNIQUE partagée backtest / realtime / parity => parité garantie.
+    mtb = max(1, int(p.get("min_trend_bars", 0) or 0))
+    conf = confirm_trend_direction(direction.to_numpy(), mtb)
+    out["signal_direction"] = conf["direction"]
+    out["trend_age"] = conf["age"]
+    out["trend_pending_dir"] = conf["candidate"]
+    out["trend_pending_count"] = conf["count"]
+    sig = pd.Series(conf["direction"], index=out.index)
+    out["signal_bull_flip"] = ((sig == 1) & (sig.shift(1) == -1)).fillna(False).astype(bool)
+    out["signal_bear_flip"] = ((sig == -1) & (sig.shift(1) == 1)).fillna(False).astype(bool)
 
     bull_filters = pd.Series(True, index=out.index)
     bear_filters = pd.Series(True, index=out.index)
@@ -303,8 +456,6 @@ def build_backtest_frame(df: pd.DataFrame, params: dict, bars_per_year: float = 
         bull_filters = bull_filters & vol_ok
         bear_filters = bear_filters & vol_ok
 
-    out["raw_bull_flip"] = raw_bull_flip.fillna(False).astype(bool)
-    out["raw_bear_flip"] = raw_bear_flip.fillna(False).astype(bool)
     out["bull_filters"] = bull_filters.fillna(False).astype(bool)
     out["bear_filters"] = bear_filters.fillna(False).astype(bool)
     return out
@@ -360,6 +511,8 @@ def compute_warmup(timeframe_name: str, bars_per_year: float, p: dict) -> int:
     else:  # day, week, month, year
         base_warmup = max(80, int(p["st_period"]) + 5, int(p["ema_period"]) + 5,
                           int(p["rsi_period"]) + 5, int(p["iv_lookback"]) + 5)
+    # v3 : la confirmation retarde la première tendance acceptée d'au plus N-1 barres.
+    base_warmup += max(0, int(p.get("min_trend_bars", 0) or 0) - 1)
     if bool(p["use_vol_filter"]):
         return max(base_warmup, max(60, int(bars_per_year)))
     return max(base_warmup, 60)
@@ -367,7 +520,8 @@ def compute_warmup(timeframe_name: str, bars_per_year: float, p: dict) -> int:
 
 def load_model(filepath: str):
     """Charge le modèle JSON et sépare proprement les paramètres de stratégie des métadonnées.
-    Retourne (params, args_namespace) ou None si le fichier est absent."""
+    Retourne (params, args_namespace, command_line, model) ou None si le fichier est absent.
+    Les modèles v2 (sans min_trend_bars) restent compatibles : défaut 0 = filtre désactivé."""
     if not os.path.exists(filepath):
         print(f"\n❌ Error: Model file '{filepath}' not found. Please run optimization first.")
         return None
@@ -400,8 +554,10 @@ def backtest_credit_spreads(df: pd.DataFrame, params: dict, risk_free: float, di
     st_line = feat["SuperTrend"].astype(float).to_numpy()
     atr = feat["ATR"].astype(float).to_numpy()
     iv = feat["iv"].astype(float).to_numpy()
-    raw_bull = feat["raw_bull_flip"].astype(bool).to_numpy()
-    raw_bear = feat["raw_bear_flip"].astype(bool).to_numpy()
+    # v3 : signaux confirmés (== bruts si min_trend_bars <= 1).
+    sig_bull = feat["signal_bull_flip"].astype(bool).to_numpy()
+    sig_bear = feat["signal_bear_flip"].astype(bool).to_numpy()
+    trend_age = feat["trend_age"].astype(int).to_numpy()
     bull_filters = feat["bull_filters"].astype(bool).to_numpy()
     bear_filters = feat["bear_filters"].astype(bool).to_numpy()
 
@@ -447,19 +603,20 @@ def backtest_credit_spreads(df: pd.DataFrame, params: dict, risk_free: float, di
             "side": side, "entry_idx": i, "entry_date": dates[i], "dte": dte,
             "exit_days": exit_days, "short_strike": float(short_strike),
             "long_strike": float(long_strike), "credit": credit, "max_loss": max_loss,
+            "trend_age_at_entry": int(trend_age[i]),
         }
 
     for i in range(warmup, n):
-        if raw_bull[i]:
+        if sig_bull[i]:
             allow_bull = True
             allow_bear = False
-        elif raw_bear[i]:
+        elif sig_bear[i]:
             allow_bear = True
             allow_bull = False
 
         if position is not None:
             elapsed_cal_days = (dates[i] - position["entry_date"]).days
-            opposite_signal = ((position["side"] == "bull_put" and raw_bear[i]) or (position["side"] == "bear_call" and raw_bull[i]))
+            opposite_signal = ((position["side"] == "bull_put" and sig_bear[i]) or (position["side"] == "bear_call" and sig_bull[i]))
             time_exit = elapsed_cal_days >= position["exit_days"]
             final_bar = i == (n - 1)
             if opposite_signal or time_exit or final_bar:
@@ -490,6 +647,7 @@ def backtest_credit_spreads(df: pd.DataFrame, params: dict, risk_free: float, di
                     "days_held_cal": elapsed_cal_days, "credit": position["credit"],
                     "exit_value": exit_value, "max_loss": position["max_loss"],
                     "pnl": pnl, "roi": roi, "reason": reason,
+                    "trend_age_at_entry": position["trend_age_at_entry"],
                 })
                 position = None
 
@@ -521,14 +679,26 @@ def plot_test_trades(test_df: pd.DataFrame, trades: list, params: dict, ticker: 
     if not trades:
         print(f"\nNo trades to plot ({set_name}).")
         return
-    df_plot = test_df.copy()
-    st_df = supertrend(df_plot, period=params["st_period"], multiplier=params["st_multiplier"])
+    p = {**default_params(), **(params or {})}
+    df_plot = prepare_df(test_df.copy())
+    _, bars_per_year, _ = detect_timeframe(df_plot)
+    st_df = build_backtest_frame(df_plot, p, bars_per_year)
+    mtb = int(p.get("min_trend_bars", 0) or 0)
+    dir_suffix = f" (confirmed >= {mtb} bars)" if mtb > 1 else ""
+
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=st_df.index, y=st_df["Close"], mode="lines", name="Close Price", line=dict(color="rgba(255,255,255,0.6)", width=1.5)))
-    st_bull = st_df["SuperTrend"].where(st_df["Direction"] == 1)
-    st_bear = st_df["SuperTrend"].where(st_df["Direction"] == -1)
-    fig.add_trace(go.Scatter(x=st_df.index, y=st_bull, mode="lines", name="SuperTrend (Bull)", line=dict(color="#00CC96", width=2, dash="dot")))
-    fig.add_trace(go.Scatter(x=st_df.index, y=st_bear, mode="lines", name="SuperTrend (Bear)", line=dict(color="#EF553B", width=2, dash="dot")))
+    # v3 : la ligne ST est colorée selon la direction du SIGNAL (confirmée si filtre actif),
+    # pour que le visuel corresponde exactement aux trades.
+    st_bull = st_df["SuperTrend"].where(st_df["signal_direction"] == 1)
+    st_bear = st_df["SuperTrend"].where(st_df["signal_direction"] == -1)
+    fig.add_trace(go.Scatter(x=st_df.index, y=st_bull, mode="lines", name=f"SuperTrend (Bull){dir_suffix}", line=dict(color="#00CC96", width=2, dash="dot")))
+    fig.add_trace(go.Scatter(x=st_df.index, y=st_bear, mode="lines", name=f"SuperTrend (Bear){dir_suffix}", line=dict(color="#EF553B", width=2, dash="dot")))
+
+    if mtb > 1:
+        raw_flip_mask = st_df["raw_bull_flip"] | st_df["raw_bear_flip"]
+        fig.add_trace(go.Scatter(x=st_df.index[raw_flip_mask], y=st_df["Close"].where(raw_flip_mask), mode="markers",
+                                 name="Raw flips (incl. filtered)", marker=dict(size=6, symbol="x", color="rgba(200,200,200,0.55)")))
 
     entry_x, entry_y, entry_custom, entry_colors = [], [], [], []
     exit_x, exit_y, exit_custom, exit_colors = [], [], [], []
@@ -547,7 +717,7 @@ def plot_test_trades(test_df: pd.DataFrame, trades: list, params: dict, ticker: 
         entry_x.append(t["entry_date"])
         entry_y.append(t["short_strike"])
         entry_colors.append(color_line)
-        entry_custom.append([status, t["side"], t["short_strike"], t["long_strike"], abs(t["short_strike"] - t["long_strike"]), t["credit"], t["dte"], t["entry_date"].strftime("%Y-%m-%d")])
+        entry_custom.append([status, t["side"], t["short_strike"], t["long_strike"], abs(t["short_strike"] - t["long_strike"]), t["credit"], t["dte"], t["entry_date"].strftime("%Y-%m-%d"), t.get("trend_age_at_entry", 0)])
 
         exit_x.append(t["exit_date"])
         spot_exit = st_df.loc[t["exit_date"], "Close"] if t["exit_date"] in st_df.index else st_df.iloc[-1]["Close"]
@@ -556,7 +726,7 @@ def plot_test_trades(test_df: pd.DataFrame, trades: list, params: dict, ticker: 
         exit_custom.append([status, t["pnl"], t["roi"] * 100, t["reason"], t["days_held_cal"], t["exit_date"].strftime("%Y-%m-%d")])
 
     fig.add_trace(go.Scatter(x=entry_x, y=entry_y, mode="markers", name="Trade Entry", marker=dict(size=12, symbol="triangle-up", color=entry_colors, line=dict(width=1.5, color="black")), customdata=entry_custom,
-                             hovertemplate="<b>%{customdata[0]}</b><br>Entry: %{customdata[7]}<br>Side: %{customdata[1]}<br>Short Strike: %{customdata[2]:.1f}<br>Long Strike: %{customdata[3]:.1f}<br>Spread Width: %{customdata[4]:.1f} pts<br>Credit: %{customdata[5]:.2f} pts<br>Target DTE: %{customdata[6]} days<extra></extra>"))
+                             hovertemplate="<b>%{customdata[0]}</b><br>Entry: %{customdata[7]}<br>Side: %{customdata[1]}<br>Short Strike: %{customdata[2]:.1f}<br>Long Strike: %{customdata[3]:.1f}<br>Spread Width: %{customdata[4]:.1f} pts<br>Credit: %{customdata[5]:.2f} pts<br>Target DTE: %{customdata[6]} days<br>Trend age at entry: %{customdata[8]} bars<extra></extra>"))
     fig.add_trace(go.Scatter(x=exit_x, y=exit_y, mode="markers", name="Trade Exit", marker=dict(size=12, symbol="x", color=exit_colors, line=dict(width=1.5, color="black")), customdata=exit_custom, hovertemplate="<b>%{customdata[0]}</b><br>Exit: %{customdata[5]}<br>PnL: %{customdata[1]:.2f} pts<br>ROI: %{customdata[2]:.2f}%<br>Reason: %{customdata[3]}<br>Days Held: %{customdata[4]} days<extra></extra>"))
 
     # Configuration du zoom : dragmode="zoom" permet la sélection rectangulaire à la souris
@@ -606,6 +776,7 @@ def explain_params(params: dict):
         "use_vol_filter": ("Use Volatility Filter", "Filter based on ATR % rank to avoid extreme vol regimes."),
         "vol_rank_min": ("Vol Rank Min", "Min percentile rank of current volatility."),
         "vol_rank_max": ("Vol Rank Max", "Max percentile rank of current volatility."),
+        "min_trend_bars": ("Minimum Trend Length (bars) — v3", "User constraint (NOT optimized). A SuperTrend flip is only accepted after N consecutive bars in the new direction => every accepted trend lasts >= N bars (no 2-bar spurious trends). Applies to entries AND opposite-signal exits, in backtest and realtime. 0/1 = disabled (v2 behavior)."),
     }
     print("\n" + "=" * 80)
     print("🧠 DETAILED EXPLANATION OF OPTIMIZED PARAMETERS")
@@ -616,9 +787,11 @@ def explain_params(params: dict):
     print("\n" + "=" * 80)
 
 
-def tscv_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
-    params = suggest_params(trial, _args)
-
+# ----------------------------------------------------------------------------
+# Objectifs Optuna (TSCV partagé + Walk-Forward + NEW min-trend)
+# ----------------------------------------------------------------------------
+def _tscv_fold_score(params: dict, df: pd.DataFrame, _args, trial: "optuna.Trial") -> float:
+    """Scoring TSCV commun (identique v2) — utilisé par tscv_objective ET min_trend_objective."""
     complexity_penalty = 0.0
     if params.get("use_ema_filter"): complexity_penalty += 0.02
     if params.get("use_rsi_filter"): complexity_penalty += 0.02
@@ -629,7 +802,7 @@ def tscv_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
 
     for train_idx, val_idx in tscv.split(df):
         eval_df = df.iloc[:val_idx[-1] + 1]
-        stats = backtest_credit_spreads(df=eval_df, params=params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+        stats = backtest_credit_spreads(df=eval_df, params=params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
 
         val_start_date = df.index[val_idx[0]]
         val_end_date = df.index[val_idx[-1]]
@@ -670,16 +843,58 @@ def tscv_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
 
     final_score = mean_score - variance_penalty - trade_penalty - complexity_penalty
 
-    trial.set_user_attr("mean_score", mean_score)
-    trial.set_user_attr("std_score", std_score)
-    trial.set_user_attr("avg_trades", avg_trades)
-    trial.set_user_attr("mean_win_rate", np.mean(fold_win_rates))
+    trial.set_user_attr("mean_score", float(mean_score))
+    trial.set_user_attr("std_score", float(std_score))
+    trial.set_user_attr("avg_trades", float(avg_trades))
+    trial.set_user_attr("mean_win_rate", float(np.mean(fold_win_rates)))
 
     return float(final_score)
 
 
+def tscv_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
+    params = suggest_params(trial, _args)
+    params["min_trend_bars"] = int(getattr(_args, "min_trend_bars", 0) or 0)
+    return _tscv_fold_score(params, df, _args, trial)
+
+
+def min_trend_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
+    """
+    NEW v3 : optimisation sous CONTRAINTE de longueur minimale des tendances.
+
+    Étape 1 — contrainte DURE sur les tendances BRUTES du SuperTrend candidat
+    (tendances complètes du TRAIN, premiers/derniers runs censurés exclus) :
+      * nb de tendances complètes >= MIN_TRENDS_FOR_CONSTRAINT ;
+      * médiane des longueurs >= --min-trend-bars ;
+      * fraction de tendances < --min-trend-bars <= --max-short-trend-frac.
+    Tout trial qui viole la contrainte est rejeté (-1.0).
+
+    Étape 2 — les trials survivants sont scorés par le TSCV standard, avec le
+    moteur de signaux CONFIRMÉS (min_trend_bars actif) : aucune tendance tradée
+    ne peut durer moins de --min-trend-bars barres (garantie par construction).
+    """
+    params = suggest_params(trial, _args)
+    mtb = int(getattr(_args, "min_trend_bars", 0) or 0)
+    params["min_trend_bars"] = mtb
+
+    raw_dir = supertrend(df, period=int(params["st_period"]), multiplier=float(params["st_multiplier"]))["Direction"].to_numpy()
+    tstats = compute_trend_stats(raw_dir, mtb)
+    ok, reason = trend_constraint_ok(tstats, mtb, getattr(_args, "max_short_trend_frac", 0.30))
+
+    trial.set_user_attr("raw_n_trends", int(tstats["n_trends"]))
+    trial.set_user_attr("raw_median_trend_len", float(tstats["median_len"]))
+    trial.set_user_attr("raw_short_trend_frac", float(tstats["short_frac"]))
+    trial.set_user_attr("trend_constraint_ok", bool(ok))
+    trial.set_user_attr("trend_constraint_reason", reason)
+
+    if not ok:
+        return -1.0
+
+    return _tscv_fold_score(params, df, _args, trial)
+
+
 def walk_forward_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
     params = suggest_params(trial, _args)
+    params["min_trend_bars"] = int(getattr(_args, "min_trend_bars", 0) or 0)
     complexity_penalty = 0.0
     if params["use_ema_filter"]: complexity_penalty += 0.02
     if params["use_rsi_filter"]: complexity_penalty += 0.02
@@ -698,7 +913,7 @@ def walk_forward_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> fl
             start_idx = max(0, end_idx - fold_size)
 
         fold_df = df.iloc[start_idx:end_idx]
-        stats = backtest_credit_spreads(df=fold_df, params=params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+        stats = backtest_credit_spreads(df=fold_df, params=params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
 
         if stats["n_trades"] < _args.min_trades_per_fold:
             return -1.0
@@ -726,10 +941,10 @@ def walk_forward_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> fl
 
     final_score = mean_score - variance_penalty - trade_penalty - complexity_penalty
 
-    trial.set_user_attr("mean_score", mean_score)
-    trial.set_user_attr("std_score", std_score)
-    trial.set_user_attr("avg_trades", avg_trades)
-    trial.set_user_attr("mean_win_rate", mean_wr)
+    trial.set_user_attr("mean_score", float(mean_score))
+    trial.set_user_attr("std_score", float(std_score))
+    trial.set_user_attr("avg_trades", float(avg_trades))
+    trial.set_user_attr("mean_win_rate", float(mean_wr))
 
     return float(final_score)
 
@@ -741,8 +956,9 @@ def check_robustness(df: pd.DataFrame, best_params: dict, n_perturbations, _args
     print("\n" + "=" * 80)
     print("🛡️ TEST DE ROBUSTESSE DES PARAMÈTRES (Perturbation)")
     print("=" * 80)
+    # NB : min_trend_bars est une CONTRAINTE utilisateur : jamais perturbée.
 
-    base_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    base_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
     base_score = base_stats["win_rate"] + 0.15 * float(np.tanh(base_stats["avg_roi"]))
     print(f"Score de base (Win Rate + ROI pondéré) : {base_score:.4f}")
     print(f"  -> Win Rate: {base_stats['win_rate']:.2%} | Avg ROI: {base_stats['avg_roi']:.2%}")
@@ -758,7 +974,7 @@ def check_robustness(df: pd.DataFrame, best_params: dict, n_perturbations, _args
             if key in perturbed_params:
                 perturbed_params[key] = max(1, perturbed_params[key] + np.random.randint(-2, 3))
 
-        stats = backtest_credit_spreads(df=df, params=perturbed_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+        stats = backtest_credit_spreads(df=df, params=perturbed_params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
         score = stats["win_rate"] + 0.15 * float(np.tanh(stats["avg_roi"]))
         perturbed_scores.append(score)
 
@@ -785,6 +1001,13 @@ def optimization(df: pd.DataFrame, _args):
         raise ImportError("Optuna is not installed. Run: pip install optuna")
     df = prepare_df(df)
 
+    mtb = int(getattr(_args, "min_trend_bars", 0) or 0)
+    if _args.rolling_function == "min-trend" and mtb < 2:
+        raise ValueError(
+            "--rolling-function min-trend requiert --min-trend-bars >= 2 "
+            "(ex: --min-trend-bars 5 pour interdire les tendances de moins de 5 barres)."
+        )
+
     timeframe_name, bars_per_year, seconds_per_bar = detect_timeframe(df)
     print(f"📊 Detected timeframe: {timeframe_name} ({bars_per_year:.1f} bars/year)")
 
@@ -803,7 +1026,10 @@ def optimization(df: pd.DataFrame, _args):
     print(f"N-splits: {_args.n_splits}  Variance Penalty Factor: {_args.variance_penalty_factor}")
     print(f"Minimum trades per fold: {_args.min_trades_per_fold}")
     print(f"Number of optuna trials: {_args.n_optuna_trials}")
-    _str_obj_fct = ""
+    print(f"Min trend bars (confirmation filter): {mtb} {'(ON — every accepted trend >= ' + str(mtb) + ' bars)' if mtb > 1 else '(OFF — v2 behavior)'}")
+    if _args.rolling_function == "min-trend":
+        print(f"Min-trend hard constraint: median raw trend >= {mtb} bars AND short-trend fraction <= {getattr(_args, 'max_short_trend_frac', 0.30):.2%} (>= {MIN_TRENDS_FOR_CONSTRAINT} completed trends)")
+
     if _args.rolling_function == "tscv":
         _str_obj_fct = "TSCV"
 
@@ -814,6 +1040,11 @@ def optimization(df: pd.DataFrame, _args):
 
         def objective(trial: "optuna.Trial") -> float:
             return walk_forward_objective(trial=trial, df=train_df, _args=_args)
+    elif _args.rolling_function == "min-trend":
+        _str_obj_fct = "TSCV + Min-Trend Constraint"
+
+        def objective(trial: "optuna.Trial") -> float:
+            return min_trend_objective(trial=trial, df=train_df, _args=_args)
     else:
         raise ValueError(f"Unknown rolling function: {_args.rolling_function}")
 
@@ -825,21 +1056,38 @@ def optimization(df: pd.DataFrame, _args):
     valid_trials = [t for t in study.trials if t.value is not None and np.isfinite(t.value) and t.value > -0.999]
     if not valid_trials:
         print("\nNo valid parameter set found. Try more data, more trials, or relax constraints.")
+        if _args.rolling_function == "min-trend":
+            print("💡 Min-trend : la contrainte est peut-être trop stricte. Essayez de baisser --min-trend-bars, "
+                  "d'augmenter --max-short-trend-frac, ou d'élargir la plage --st-multiplier (un multiplicateur "
+                  "plus élevé produit naturellement des tendances plus longues).")
         return study
 
     best_trial = max(valid_trials, key=lambda t: t.value)
-    best_params = best_trial.params
+    # min_trend_bars est une contrainte utilisateur (hors espace suggéré) : on la réinjecte.
+    best_params = {**best_trial.params, "min_trend_bars": mtb}
 
     print("\n" + "=" * 80)
     print("🏆 BEST PARAMS FOUND")
     print("=" * 80)
     explain_params(best_params)
 
-    train_stats = backtest_credit_spreads(df=train_df, params=best_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    # --- v3 : statistiques de longueur des tendances (brutes vs confirmées/tradées).
+    trend_stats_saved = {}
+    raw_dir_train = supertrend(train_df, period=int(best_params["st_period"]), multiplier=float(best_params["st_multiplier"]))["Direction"].to_numpy()
+    trend_stats_saved["train_raw"] = print_trend_stats(
+        "TRAIN — RAW SuperTrend trend lengths", raw_dir_train, mtb,
+        max_short_frac=getattr(_args, "max_short_trend_frac", 0.30) if _args.rolling_function == "min-trend" else None)
+    if mtb > 1:
+        feat_train = build_backtest_frame(train_df, best_params, bars_per_year)
+        trend_stats_saved["train_confirmed"] = print_trend_stats(
+            "TRAIN — CONFIRMED (traded) trend lengths", feat_train["signal_direction"].to_numpy(), mtb)
+        print("  ℹ️ Par construction, toute tendance confirmée complète dure >= min_trend_bars barres.")
+
+    train_stats = backtest_credit_spreads(df=train_df, params=best_params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
     print_stats("Train (In-Sample)", train_stats, getattr(_args, "contract_multiplier", 100))
     if test_df is None or len(test_df) <= 150:
         raise ValueError("Test set too small (>150 bars required). Adjust --train-test-split or load more data.")
-    test_stats = backtest_credit_spreads(df=test_df, params=best_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    test_stats = backtest_credit_spreads(df=test_df, params=best_params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
     print_stats("Test (Out-of-Sample)", test_stats, getattr(_args, "contract_multiplier", 100))
 
     train_wr, test_wr = train_stats["win_rate"], test_stats["win_rate"]
@@ -858,13 +1106,16 @@ def optimization(df: pd.DataFrame, _args):
         print("✅ SUCCÈS : Le modèle se généralise bien aux données non vues.")
     print("=" * 80)
 
-    if getattr(_args,"plot",False):
+    if getattr(_args, "plot", False):
         plot_test_trades(test_df, test_stats["trades"], best_params, ticker=_args.ticker, timeframe_name=timeframe_name)
 
     check_robustness(df=df, best_params=best_params, n_perturbations=5, _args=_args)
 
-    full_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    full_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
     print_stats("Full Dataset", full_stats, getattr(_args, "contract_multiplier", 100))
+
+    raw_dir_full = supertrend(df, period=int(best_params["st_period"]), multiplier=float(best_params["st_multiplier"]))["Direction"].to_numpy()
+    trend_stats_saved["full_raw"] = compute_trend_stats(raw_dir_full, mtb)
 
     model_to_save = {**best_params, "args": vars(_args), "command_line": _args.command_line, "train_start": train_df.index[0], "train_end": train_df.index[-1], "test_start": test_df.index[0], "test_end": test_df.index[-1], "test_stats": test_stats}
     model_to_save["test_stats"]["trades"] = []
@@ -872,12 +1123,14 @@ def optimization(df: pd.DataFrame, _args):
     model_to_save["train_stats"]["trades"] = []
     model_to_save["full_stats"] = full_stats
     model_to_save["full_stats"]["trades"] = []
+    model_to_save["trend_stats"] = trend_stats_saved
     output_dir = getattr(_args, "output_dir", "super_trend_indicator__models")
     os.makedirs(output_dir, exist_ok=True)
     _str_partname = (f"trainwr{train_stats['win_rate']:.6f}_trainden{train_stats['density']:.6f}_"
                      f"testwr{test_stats['win_rate']:.6f}_testden{test_stats['density']:.6f}_"
-                     f"dte{int(model_to_save['dte']):02d}_stm{float(model_to_save['st_multiplier']):09.6f}")
-    model_path = "\\\\?\\" + os.path.abspath(os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json"))
+                     f"dte{int(model_to_save['dte']):02d}_stm{float(model_to_save['st_multiplier']):09.6f}_mtb{mtb:02d}")
+    abs_path = os.path.abspath(os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json"))
+    model_path = ("\\\\?\\" + abs_path) if os.name == "nt" else abs_path
     with open(model_path, 'w') as f:
         def json_serial(obj):
             if hasattr(obj, 'isoformat'):
@@ -886,60 +1139,35 @@ def optimization(df: pd.DataFrame, _args):
         json.dump(model_to_save, f, indent=4, default=json_serial)
     print(f"\n💾 Best parameters successfully saved to {model_path}")
 
-    return {"study": study, "best_params": best_params, "full_stats": full_stats, "model_path": model_path, "model_to_save":model_to_save, "train_stats": train_stats, "test_stats": test_stats}
+    return {"study": study, "best_params": best_params, "full_stats": full_stats, "model_path": model_path, "model_to_save": model_to_save, "train_stats": train_stats, "test_stats": test_stats}
 
 
 # ----------------------------------------------------------------------------
 # Realtime Prediction Function
 # ----------------------------------------------------------------------------
-def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args=None):
+def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = False):
     """
-    Prédiction temps réel sur la DERNIÈRE bougie close.
+    Cœur temps réel SUR UN DATAFRAME (dernière bougie close = décision).
+    Partagé par realtime() (données live) et verify_realtime_parity() (préfixes
+    historiques) — c'est ce partage qui rend la parité testable et exacte.
 
     Rejeu EXACT de la machine à états du backtest (flags allow_bull/allow_bear
-    persistants + position unique + sorties sur flip opposé / temps).
+    persistants + position unique + sorties sur flip opposé / temps), avec les
+    mêmes signaux CONFIRMÉS (min_trend_bars) que le backtest.
 
-    Actions retournées :
-      - "enter" : ouvrir un nouveau spread au close de la dernière bougie ;
-      - "exit"  : FERMER la position simulée (time_exit / opposite_signal).
-                  Si le flip opposé déclenche aussi une réentrée valide, la
-                  nouvelle position est dans out["reenter"] -> fermer l'ancienne
-                  AVANT d'ouvrir la nouvelle ;
-      - "hold"  : position simulée toujours ouverte, rien à faire ;
-      - "none"  : aucun setup actif.
-
+    Actions : "enter" / "exit" (+ "reenter" éventuel) / "hold" / "none".
     Différences volontaires vs backtest (mode live) :
       - pas de sortie forcée "end_of_data" sur la dernière bougie ;
       - entrée permise sur la dernière bougie (les données live continuent).
-
     """
-    loaded = load_model(filepath)
-    if loaded is None:  # fichier absent -> sortie propre (pas de crash d'unpack)
-        return None
-    best_params, _args, command_line, _ = loaded
-
-    if current_args is not None:
-        strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
-        for key in strict:
-            got = getattr(_args, key, None)
-            want = getattr(current_args, key, None)
-            if want is not None and got is not None and got != want:
-                raise ValueError(
-                    f"Model/run mismatch on --{key.replace('_', '-')}: "
-                    f"model was trained with {got!r}, current run uses {want!r}. "
-                    f"Refusing to generate signals with a mismatched model."
-                )
-
-    if verbose:
-        print(f"Command Line: {command_line}")
-
     df = prepare_df(df)
     if len(df) < 2:
         return {"action": "none", "reason": "insufficient_history"}
 
     timeframe_name, bars_per_year, seconds_per_bar = detect_timeframe(df)
 
-    p = {**default_params(), **best_params}
+    p = {**default_params(), **(params or {})}
+    mtb = int(p.get("min_trend_bars", 0) or 0)
     warmup = compute_warmup(timeframe_name, bars_per_year, p)  # source unique partagée backtest/live
     feat = build_backtest_frame(df, p, bars_per_year)
     n = len(feat)
@@ -958,6 +1186,10 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
     spot = float(last_bar["Close"])
     st = float(last_bar["SuperTrend"])
     direction = int(last_bar["Direction"])
+    sig_direction = int(last_bar["signal_direction"])
+    trend_age = int(last_bar["trend_age"])
+    pend_dir = int(last_bar["trend_pending_dir"])
+    pend_cnt = int(last_bar["trend_pending_count"])
     rsi = float(last_bar["rsi"]) if pd.notna(last_bar["rsi"]) else 50.0
     iv = float(last_bar["iv"]) if pd.notna(last_bar["iv"]) else 0.20
     sigma = iv if (np.isfinite(iv) and iv > 0.0) else 0.20
@@ -970,7 +1202,13 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
         print(f"📅 Last closed bar    : {date_str}")
         print(f"💰 Current Spot Price : {spot:.2f}")
         print(f"📈 SuperTrend Value   : {st:.2f}")
-        print(f"🧭 Current Direction  : {'BULLISH 🟢' if direction == 1 else 'BEARISH 🔴'}")
+        print(f"🧭 Raw Direction      : {'BULLISH 🟢' if direction == 1 else 'BEARISH 🔴'}")
+        sig_txt = 'BULLISH 🟢' if sig_direction == 1 else ('BEARISH 🔴' if sig_direction == -1 else '— (aucune tendance confirmée)')
+        print(f"✅ Signal Direction   : {sig_txt}  (trend age: {trend_age} bars)")
+        if mtb > 1:
+            print(f"🔒 Min trend filter   : {mtb} bars (toute tendance acceptée dure >= {mtb} barres)")
+            if pend_dir != 0:
+                print(f"⏳ Pending flip       : {'BULL' if pend_dir == 1 else 'BEAR'} {pend_cnt}/{mtb} barres — pas encore confirmé")
         print(f"⚡ Current RSI        : {rsi:.2f}")
         print(f"🌊 Current IV (Scaled): {sigma:.2%}")
 
@@ -979,8 +1217,9 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
     st_line = feat["SuperTrend"].astype(float).to_numpy()
     atr = feat["ATR"].astype(float).to_numpy()
     iv_arr = feat["iv"].astype(float).to_numpy()
-    raw_bull = feat["raw_bull_flip"].astype(bool).to_numpy()
-    raw_bear = feat["raw_bear_flip"].astype(bool).to_numpy()
+    sig_bull = feat["signal_bull_flip"].astype(bool).to_numpy()
+    sig_bear = feat["signal_bear_flip"].astype(bool).to_numpy()
+    trend_age_arr = feat["trend_age"].astype(int).to_numpy()
     bull_f = feat["bull_filters"].astype(bool).to_numpy()
     bear_f = feat["bear_filters"].astype(bool).to_numpy()
 
@@ -1027,6 +1266,7 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
             "side": side, "entry_idx": i, "entry_date": dates[i], "dte": dte,
             "exit_days": exit_days, "short_strike": float(short_strike),
             "long_strike": float(long_strike), "credit": credit, "max_loss": max_loss,
+            "trend_age_at_entry": int(trend_age_arr[i]),
         }
 
     # ---- Rejeu de la boucle du backtest (flags persistants + position unique). ----
@@ -1036,17 +1276,17 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
     opened_at = None
     last_exit = None
     for i in range(warmup, n):
-        if raw_bull[i]:
+        if sig_bull[i]:
             allow_bull = True
             allow_bear = False
-        elif raw_bear[i]:
+        elif sig_bear[i]:
             allow_bear = True
             allow_bull = False
 
         if position is not None:
             elapsed_cal_days = (dates[i] - position["entry_date"]).days
-            opposite_signal = ((position["side"] == "bull_put" and raw_bear[i]) or
-                               (position["side"] == "bear_call" and raw_bull[i]))
+            opposite_signal = ((position["side"] == "bull_put" and sig_bear[i]) or
+                               (position["side"] == "bear_call" and sig_bull[i]))
             time_exit = elapsed_cal_days >= position["exit_days"]
             if opposite_signal or time_exit:
                 last_exit = {"exit_idx": i, "exit_date": dates[i],
@@ -1073,7 +1313,7 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
         remaining_cal_days = max(0, last_exit["dte"] - elapsed_cal_days)
         sig = iv_arr[-1]
         sig = sig if (np.isfinite(sig) and sig > 0.0) else 0.20
-        exit_value = credit_spread_value(last_exit["side"], close[-1], last_exit["short_strike"],last_exit["long_strike"], remaining_cal_days / 365.0, sig, _risk_free_rate, _dividend_yield)
+        exit_value = credit_spread_value(last_exit["side"], close[-1], last_exit["short_strike"], last_exit["long_strike"], remaining_cal_days / 365.0, sig, _risk_free_rate, _dividend_yield)
         pnl = last_exit["credit"] - exit_value - _cost_per_spread
 
         if last_exit["reason"] == "opposite_signal":
@@ -1082,10 +1322,10 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
                              (last_exit["side"] == "bear_call" and close[-1] < entry_spot)
             if favorable_move and pnl < 0.0:
                 pnl = abs(pnl)
-                exit_value = last_exit["credit"] - _args.cost_per_spread - pnl
+                exit_value = last_exit["credit"] - _cost_per_spread - pnl
                 if exit_value < 0.0:
                     exit_value = 0.0
-                    pnl = last_exit["credit"] - _args.cost_per_spread
+                    pnl = last_exit["credit"] - _cost_per_spread
 
         roi = pnl / last_exit["max_loss"] if last_exit["max_loss"] > 0.0 else 0.0
         out = {"action": "exit", "exit_value": exit_value, "pnl": pnl, "roi": roi,
@@ -1118,7 +1358,8 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
             print(f"  ⚠️ Max Loss         : {position['max_loss']:.2f} pts (${position['max_loss'] * _contract_multiplier:,.0f})")
             print(f"  📈 Return on Risk   : {(position['credit'] / position['max_loss']) * 100:.2f}%")
             print(f"  ⏳ Target DTE       : {dte} calendar days")
-            print(f"  🏁 Exit Target      : {exit_days} calendar days (ou flip opposé)")
+            print(f"  🏁 Exit Target      : {exit_days} calendar days (ou flip opposé confirmé)")
+            print(f"  📏 Trend age        : {position['trend_age_at_entry']} barres" + (f" (min requis: {mtb})" if mtb > 1 else ""))
             print("=" * 60)
         return {"action": "enter", **position}
 
@@ -1128,14 +1369,14 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
         remaining_cal_days = max(0, position["dte"] - elapsed_cal_days)
         sig = iv_arr[-1]
         sig = sig if (np.isfinite(sig) and sig > 0.0) else 0.20
-        exit_value = credit_spread_value(position["side"], close[-1], position["short_strike"],position["long_strike"], remaining_cal_days / 365.0, sig, _risk_free_rate, _dividend_yield)
+        exit_value = credit_spread_value(position["side"], close[-1], position["short_strike"], position["long_strike"], remaining_cal_days / 365.0, sig, _risk_free_rate, _dividend_yield)
         unrealized_pnl = position["credit"] - exit_value - _cost_per_spread
         if verbose:
             print(f"\n✋ HOLD: position simulée {position['side'].upper().replace('_', ' ')} ouverte le "
                   f"{position['entry_date'].date()} ({position['short_strike']:.0f}/{position['long_strike']:.0f})")
             print(f"  💵 Crédit initial   : {position['credit']:.2f} pts | Valeur actuelle : {exit_value:.2f} pts")
             print(f"  📊 PnL latent       : {unrealized_pnl:+.2f} pts (${unrealized_pnl * _contract_multiplier:+,.0f})")
-            print(f"  🏁 Sortie temps dans {max(0, position['exit_days'] - elapsed_cal_days)} j cal. (ou flip opposé)")
+            print(f"  🏁 Sortie temps dans {max(0, position['exit_days'] - elapsed_cal_days)} j cal. (ou flip opposé confirmé)")
             print("  ℹ️ Le backtest n'ouvrirait PAS de nouvelle position ici (position déjà ouverte).")
             print("=" * 60)
         return {"action": "hold", "days_held": elapsed_cal_days, "exit_value": exit_value,
@@ -1143,12 +1384,46 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
 
     # 4) Aucun setup.
     if verbose:
-        print("\n⚠️ NO ACTION: pas de setup actif (aucun flip en attente, filtres non satisfaits, ou spread rejeté).")
+        print("\n⚠️ NO ACTION: pas de setup actif (aucun flip confirmé en attente, filtres non satisfaits, ou spread rejeté).")
         print(f"   état: allow_bull={allow_bull}, allow_bear={allow_bear}, "
               f"bull_filters={bool(bull_f[-1])}, bear_filters={bool(bear_f[-1])}")
+        if mtb > 1 and pend_dir != 0:
+            print(f"   ⏳ flip {'BULL' if pend_dir == 1 else 'BEAR'} en cours de confirmation : {pend_cnt}/{mtb} barres.")
         print("=" * 60)
     return {"action": "none", "allow_bull": allow_bull, "allow_bear": allow_bear,
-            "bull_filters": bool(bull_f[-1]), "bear_filters": bool(bear_f[-1])}
+            "bull_filters": bool(bull_f[-1]), "bear_filters": bool(bear_f[-1]),
+            "trend_pending_dir": pend_dir, "trend_pending_count": pend_cnt}
+
+
+def realtime(filepath: str, current_args=None):
+    """
+    Wrapper live : charge le modèle + les données du factory, puis délègue au
+    cœur realtime_from_df() (partagé avec le test de parité).
+    """
+    loaded = load_model(filepath)
+    if loaded is None:  # fichier absent -> sortie propre (pas de crash d'unpack)
+        return None
+    best_params, _args, command_line, _ = loaded
+    verbose = getattr(current_args, "verbose", False)
+    data = factory_load_data(_dataset_id=_args.dataset_id, _ticker=_args.ticker, _args={"remove_multi_index": True, "realtime": True})
+    df = prepare_df(data)
+    if getattr(current_args, "clip_n", 0) > 0:
+        df = df.iloc[0:-current_args.clip_n].copy()
+
+    if current_args is not None:
+        strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
+        for key in strict:
+            got = getattr(_args, key, None)
+            want = getattr(current_args, key, None)
+            if want is not None and got is not None and got != want:
+                raise ValueError(
+                    f"Model/run mismatch on --{key.replace('_', '-')}: "
+                    f"model was trained with {got!r}, current run uses {want!r}. "
+                    f"Refusing to generate signals with a mismatched model."
+                )
+
+    if verbose: print(f"Command Line: {command_line}")
+    return realtime_from_df(df, best_params, _args, verbose=verbose)
 
 
 # ----------------------------------------------------------------------------
@@ -1156,7 +1431,7 @@ def realtime(df: pd.DataFrame, filepath: str, verbose: bool = True, current_args
 # ----------------------------------------------------------------------------
 def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, current_args=None) -> dict:
     """
-    Vérifie que realtime() reproduit EXACTEMENT le backtest, entrées ET sorties.
+    Vérifie que realtime_from_df() reproduit EXACTEMENT le backtest, entrées ET sorties.
     Principe (causal) : un signal sur la bougie t est correct si et seulement si
     le backtest, sur l'historique complet, agit en t.
 
@@ -1164,9 +1439,9 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     - Sortie attendue  : action "exit" (time_exit / opposite_signal), hors
       "end_of_data" (le live ne force pas de sortie sur la dernière bougie).
 
-    On teste des préfixes historiques volontairement anciens (pas de garde de
-    fraîcheur dans realtime()). Peut être long sur de gros datasets intraday
-    -> augmenter `step`.
+    v3 : appelle realtime_from_df() sur des préfixes du MÊME DataFrame (la v2
+    appelait realtime() avec une signature invalide). Peut être long sur de gros
+    datasets intraday -> augmenter `step`.
     """
     loaded = load_model(filepath)
     assert loaded is not None
@@ -1186,7 +1461,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
 
     df = prepare_df(df)
 
-    stats = backtest_credit_spreads(df=df, params=params, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    stats = backtest_credit_spreads(df=df, params=params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
     entries = {int(df.index.get_loc(t["entry_date"])): t for t in stats["trades"]}
     exits = {int(df.index.get_loc(t["exit_date"])): t for t in stats["trades"]
              if t["reason"] != "end_of_data"}
@@ -1202,7 +1477,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     n_exit_mism = 0
     mismatches = []
     for t in range(100, len(df) - 1, max(1, int(step))):
-        r = realtime(df.iloc[:t + 1], filepath, verbose=False)
+        r = realtime_from_df(df.iloc[:t + 1], params, _args, verbose=False)
         n_checked += 1
 
         # --- Entrée : 'enter' OU 'exit' avec 'reenter' ---
@@ -1298,9 +1573,12 @@ def ploty(df: pd.DataFrame, filepath: str, current_args=None):
     timeframe_name, bars_per_year, seconds_per_bar = detect_timeframe(df)
     p = {**default_params(), **best_params}
 
-    full_stats = backtest_credit_spreads(df=df, params=p, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    full_stats = backtest_credit_spreads(df=df, params=p, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
     print(f"📊 Plotting FULL dataset: {len(df)} bars | {df.index[0]} :: {df.index[-1]} | timeframe={timeframe_name}")
     print_stats("Full Dataset (saved model)", full_stats, getattr(_args, "contract_multiplier", 100))
+
+    raw_dir = supertrend(df, period=int(p["st_period"]), multiplier=float(p["st_multiplier"]))["Direction"].to_numpy()
+    print_trend_stats("FULL — RAW SuperTrend trend lengths (saved model)", raw_dir, int(p.get("min_trend_bars", 0) or 0))
 
     plot_test_trades(df, full_stats["trades"], p, ticker=_args.ticker, timeframe_name=timeframe_name, set_name="Full Dataset")
     return full_stats
@@ -1344,8 +1622,11 @@ def staty(df: pd.DataFrame, filepath: str, current_args=None):
         return None
 
     p = {**default_params(), **best_params}
-    full_stats = backtest_credit_spreads(df=df, params=p, risk_free=getattr(_args,"risk_free_rate",0.035), div_yield=getattr(_args,"dividend_yield",0.013), strike_step=getattr(_args,"strike_step", 5.0), cost_per_spread=getattr(_args,"cost_per_spread",0.5))
+    full_stats = backtest_credit_spreads(df=df, params=p, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
     trades = full_stats["trades"]
+
+    raw_dir = supertrend(df, period=int(p["st_period"]), multiplier=float(p["st_multiplier"]))["Direction"].to_numpy()
+    print_trend_stats("FULL — RAW SuperTrend trend lengths (saved model)", raw_dir, int(p.get("min_trend_bars", 0) or 0))
 
     # Bougies par année civile + trades groupés par année d'ENTRÉE.
     bars_by_year = df.groupby(df.index.year).size()
@@ -1367,7 +1648,7 @@ def staty(df: pd.DataFrame, filepath: str, current_args=None):
 
     total_wins = sum(r["wins"] for r in yearly)
     print("\n" + "=" * 62)
-    print(f"📅 STATY — WIN RATE / DENSITY PAR ANNÉE ({getattr(_args, 'ticker', '?')})")
+    print(f"📅 STATY — WIN RATE / DENSITY PAR ANNÉE ({getattr(_args, 'ticker', '?')}) {filepath}")
     print("=" * 62)
     print(f"{'Année':<8}{'Bougies':>9}{'Trades':>8}{'Wins':>6}{'Win Rate':>11}{'Density':>11}")
     print("-" * 62)
@@ -1415,7 +1696,7 @@ def parse_args():
     mode_exclusive.add_argument(
         "--verify-parity",
         action="store_true",
-        help="Diagnostic : vérifie que realtime() reproduit exactement les entrées du backtest sur chaque bougie."
+        help="Diagnostic : vérifie que realtime() reproduit exactement les entrées ET sorties du backtest sur chaque bougie."
     )
     mode_exclusive.add_argument(
         "--ploty",
@@ -1464,7 +1745,7 @@ def parse_args():
         "--output-dir",
         type=str,
         default="super_trend_indicator__models",
-        help=""
+        help="Répertoire de sauvegarde des modèles optimisés."
     )
 
     # --- Groupe 3: Paramètres d'optimisation (Optuna) ---
@@ -1475,7 +1756,7 @@ def parse_args():
         nargs=2,
         default=(2.0, 2.0),
         metavar=('VAL1', 'VAL2'),
-        help="Spécifiez deux valeurs de type float séparées par un espace."
+        help="Bornes [min max] du multiplicateur SuperTrend explorées par Optuna."
     )
     opt_group.add_argument(
         "--dte",
@@ -1483,14 +1764,33 @@ def parse_args():
         nargs=2,
         default=(5, 21),
         metavar=('VAL1', 'VAL2'),
-        help="Spécifiez deux valeurs de type int séparées par un espace."
+        help="Bornes [min max] du DTE (jours calendaires) explorées par Optuna."
     )
     opt_group.add_argument(
         "--rolling-function",
         type=str,
-        choices=["walk-forward", "tscv"],
+        choices=["walk-forward", "tscv", "min-trend"],
         default="tscv",
-        help="Fonction objectif pour Optuna : 'walk-forward' (fenêtres glissantes) ou 'tscv' (TimeSeriesSplit)."
+        help="Fonction objectif pour Optuna : 'walk-forward' (fenêtres glissantes), 'tscv' (TimeSeriesSplit), "
+             "ou 'min-trend' (NEW : TSCV + contrainte DURE de longueur minimale des tendances — requiert --min-trend-bars >= 2)."
+    )
+    opt_group.add_argument(
+        "--min-trend-bars",
+        type=int,
+        default=0,
+        help="NEW v3 : longueur MINIMALE d'une tendance (en BARRES, bull ou bear ; 1 barre = 1 jour en timeframe day). "
+             "0/1 = désactivé (comportement v2). Si >= 2 : un flip SuperTrend n'est confirmé qu'après N barres consécutives "
+             "dans la nouvelle direction => toute tendance acceptée dure >= N barres (anti-tendances-parasites de 2 jours). "
+             "Appliqué aux entrées ET aux sorties sur flip opposé, en backtest comme en realtime, et sauvegardé dans le modèle. "
+             "Avec --rolling-function min-trend, sert aussi de seuil à la contrainte statistique dure sur les tendances brutes."
+    )
+    opt_group.add_argument(
+        "--max-short-trend-frac",
+        type=float,
+        default=0.30,
+        help="Mode 'min-trend' uniquement : fraction maximale tolérée de tendances BRUTES complètes plus courtes que "
+             "--min-trend-bars (0.0 = aucune tolérance). Le trial est aussi rejeté si la médiane des longueurs de "
+             "tendances brutes est < --min-trend-bars, ou s'il y a moins de 5 tendances complètes."
     )
     opt_group.add_argument(
         "--n-optuna-trials",
@@ -1508,7 +1808,7 @@ def parse_args():
         "--n-splits",
         type=int,
         default=5,
-        help="Nombre de splits/folds pour la validation croisée temporelle (TSCV) ou Walk-Forward."
+        help="Nombre de splits/folds pour la validation croisée temporelle (TSCV / min-trend) ou Walk-Forward."
     )
     opt_group.add_argument(
         "--min-trades-per-fold",
@@ -1520,7 +1820,7 @@ def parse_args():
         "--variance-penalty-factor",
         type=float,
         default=0.5,
-        help=""
+        help="Poids de la pénalité sur l'écart-type des scores entre folds (stabilité)."
     )
 
     # --- Groupe 4: Paramètres de marché (hypothèses globales) ---
@@ -1559,6 +1859,7 @@ def parse_args():
     # --- Groupe 5: Paramètres généraux ---
     misc_group = parser.add_argument_group("Paramètres généraux")
     misc_group.add_argument("--plot", action="store_true", default=False, help="Après l'optimisation, affiche le graphique de l'ensemble de TEST.")
+    misc_group.add_argument("--verbose", action="store_true", default=False, help="Affichage détaillé (notamment en --realtime).")
 
     return parser.parse_args()
 
@@ -1570,19 +1871,16 @@ def entry(args):
     command_line = f"python " + " ".join(sys.argv)
     args.command_line = command_line
     trim_start_n = getattr(args, "trim_start_n", 6464)
-    if args.dataset_id != "day": assert 0 == trim_start_n
+    if getattr(args, "dataset_id", "day") != "day": assert 0 == trim_start_n
+
     if getattr(args, "optimize", False):
         data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "use_fyahoo_if_required": True, "reduce_n": -trim_start_n})
         data = prepare_df(data)
-        results_of_optimization = optimization(df=data, _args=args, )
+        results_of_optimization = optimization(df=data, _args=args)
         return results_of_optimization
 
-    elif getattr(args, "realtime", False):
-        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True})
-        data = prepare_df(data)
-        if args.clip_n > 0:
-            data = data.iloc[0:-args.clip_n].copy()
-        results_of_realtime = realtime(df=data, filepath=args.filepath, current_args=args)
+    elif getattr(args, "realtime", False) or "realtime" == getattr(args, "mode", None):
+        results_of_realtime = realtime(filepath=args.filepath, current_args=args)
         return results_of_realtime
 
     elif getattr(args, "verify_parity", False):
@@ -1593,29 +1891,29 @@ def entry(args):
         results_of_verify_parity = verify_realtime_parity(df=data, filepath=args.filepath, step=1, current_args=args)
         return results_of_verify_parity
 
-    elif getattr(args,"ploty", False):
-        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True})
+    elif getattr(args, "ploty", False) or "ploty" == getattr(args, "mode", None):
+        data = factory_load_data(_dataset_id=getattr(args, "dataset_id", "day"), _ticker=getattr(args, "ticker", "^GSPC"), _args={"remove_multi_index": True, "realtime": True})
         data = prepare_df(data)
-        if args.clip_n > 0:
+        if getattr(args, "clip_n", 0) > 0:
             data = data.iloc[0:-args.clip_n].copy()
-        if args.trim_start_n > 0:
+        if getattr(args, "trim_start_n", 0) > 0:
             data = data.iloc[args.trim_start_n:].copy()
         ploty(df=data, filepath=args.filepath, current_args=args)
         return None
 
-    elif getattr(args,"staty", False):
-        data = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"remove_multi_index": True, "realtime": True})
+    elif getattr(args, "staty", False) or "staty" == getattr(args, "mode", None):
+        data = factory_load_data(_dataset_id=getattr(args, "dataset_id", "day"), _ticker=getattr(args, "ticker", "^GSPC"), _args={"remove_multi_index": True, "realtime": True})
         data = prepare_df(data)
-        if args.clip_n > 0:
+        if getattr(args, "clip_n", 0) > 0:
             data = data.iloc[0:-args.clip_n].copy()
-        if args.trim_start_n > 0:
+        if getattr(args, "trim_start_n", 0) > 0:
             data = data.iloc[args.trim_start_n:].copy()
         return staty(df=data, filepath=args.filepath, current_args=args)
 
-    elif getattr(args,"default", False):
+    elif getattr(args, "default", False):
         # Mode visualisation simple
         _ticker = getattr(args, "ticker", "^GSPC")
-        data = factory_load_data(_dataset_id=getattr(args,"dataset_id", "day"), _ticker=_ticker, _args={"remove_multi_index": True})
+        data = factory_load_data(_dataset_id=getattr(args, "dataset_id", "day"), _ticker=_ticker, _args={"remove_multi_index": True})
         data = prepare_df(data)
 
         # Détecter le timeframe
