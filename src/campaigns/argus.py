@@ -1382,8 +1382,8 @@ def entry():
                 make_display(info=argus__information_displayed)
 
             # Wait
-            if is_market_open(): time.sleep(9)
-            else: time.sleep(90)
+            if is_market_open(): time.sleep(3)
+            else: time.sleep(33)
         except Exception as eee:
             print(eee)
             traceback.print_exc()
