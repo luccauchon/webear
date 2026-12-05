@@ -1119,7 +1119,7 @@ def entry():
             scheduler.add_job(request_for_quant, 'cron',day_of_week='mon-fri', hour='10-14', minute='*/5',kwargs=_tmp_kwargs)
             scheduler.add_job(request_for_quant, 'cron',day_of_week='mon-fri', hour='15', minute='0,5,10,15,20,25,30',kwargs=_tmp_kwargs)
             scheduler.add_job(request_for_quant, 'date', kwargs=_tmp_kwargs)
-        scheduler.add_job(request_for_quant, 'cron', day_of_week='mon-thu', hour=23, minute=0, kwargs={**quant__kwargs} | {"compute_win_rate": True, "nb_worker": 4})
+        scheduler.add_job(request_for_quant, 'cron', day_of_week='fri', hour=23, minute=0, kwargs={**quant__kwargs} | {"compute_win_rate": True, "nb_worker": 4})
         # scheduler.add_job(request_for_quant, 'date', kwargs={**quant__kwargs} | {"compute_win_rate": True, "nb_worker": 4})
     if starter_auth["quant"]: setup_quant()
 
@@ -1382,7 +1382,8 @@ def entry():
                 make_display(info=argus__information_displayed)
 
             # Wait
-            time.sleep(9)
+            if is_market_open(): time.sleep(9)
+            else: time.sleep(90)
         except Exception as eee:
             print(eee)
             traceback.print_exc()
