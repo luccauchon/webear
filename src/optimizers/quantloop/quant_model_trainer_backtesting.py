@@ -72,7 +72,7 @@ def _target_type(value: str):
     return value
 
 
-def parse_arg(argv=None) -> Namespace:
+def _parse_arg(argv=None) -> Namespace:
     """
     Parse all parameters that were previously hard-coded in entry().
 
@@ -157,6 +157,7 @@ def parse_arg(argv=None) -> Namespace:
         dest="quant_dataset",
         type=str,
         default=None,
+        required=True,
         help="Path to the compiled quant dataset.",
     )
 
@@ -165,6 +166,7 @@ def parse_arg(argv=None) -> Namespace:
         dest="quant_model",
         type=str,
         default=None,
+        required=True,
         help="Path to the trained quant model pickle.",
     )
 
@@ -231,6 +233,7 @@ def parse_arg(argv=None) -> Namespace:
         ),
     )
     parser.add_argument('--verbose', action=argparse.BooleanOptionalAction, default=True, help='Verbose output')
+
     return parser.parse_args(argv)
 
 
@@ -331,7 +334,7 @@ def _run_backtesting(config, df_mom, dataset_id, dry_run=False):
             value_on_expiring_day = df_mom.loc[
                 previous_weekday_with_check(expiring_date, df_mom)
             ]["Close"].values[0]
-
+        assert target_type in ["soft_higher", "in_between"]
         if target_type == "soft_higher":
             if target_pourcentage_used_pred_0 is None:
                 target_pourcentage_used_pred_0 = 1 + modifier_pct_pred_0 * result["target_pourcentage_used"]
@@ -507,7 +510,7 @@ def _run_backtesting(config, df_mom, dataset_id, dry_run=False):
     win_rate = _safe_divide(sum(results.values()), len(results))
     win_rate_pred_0 = _safe_divide(sum(results_pred_0.values()), len(results_pred_0))
     win_rate_pred_1 = _safe_divide(sum(results_pred_1.values()), len(results_pred_1))
-
+    assert target_type in ["soft_higher", "in_between"]
     if target_type == "soft_higher":
         if config.verbose:
             print(
@@ -587,7 +590,7 @@ def _run_iterate_backtesting(args, df_mom, go_back_ranges, squeeze=True):
               f"\n\tLength backtesting : {args_copie.end_go_back_length} {args.dataset_id}"
               f"\n\tTarget type: {model_parameters['target_type']}"
               f"\n\tTarget pourcentage used by model: {model_parameters['target_pourcentage_used']}")
-
+        assert "soft_higher" == model_parameters['target_type']
         if "soft_higher" == model_parameters['target_type']:
             # strike *= 1 + M*cte  where factor = 1 + M*cte and 0<cte<1
             decreasing_modifier_call_credit_spread = list(np.linspace(-0.5, 1, 202))
@@ -672,17 +675,20 @@ def _run_iterate_backtesting(args, df_mom, go_back_ranges, squeeze=True):
 
 def entry(args):
     dataset_id, ticker = "month", "^GSPC"
-    df_mom = factory_load_data(_dataset_id=dataset_id, _ticker=ticker, _args={}, )
 
-    args.quant_dataset = r"D:\Finance\compiled_models\quant\2026.05.06\generated__combined_month_macro.data"
-    args.quant_model   = r"D:\Finance\compiled_models\quant\2026.05.06\best_model_RandomForestClassifier_soft_higher_20260506_004718.pkl"
+    output_filename__opt_target_perc = os.path.join(Path(args.quant_dataset).parent, "optimal_target_percentage.json")
+    output_filename__backtest_results = os.path.join(Path(args.quant_dataset).parent, "backtest_results.txt")
+    if os.path.exists(output_filename__backtest_results) and os.path.exists(output_filename__opt_target_perc):
+        print(f"Files {output_filename__backtest_results} and {output_filename__opt_target_perc} already exist.")
+        return
+
+    df_mom = factory_load_data(_dataset_id=dataset_id, _ticker=ticker, _args={}, )
 
     end_go_back_length__2__optimal_target_percentage = _run_iterate_backtesting(args=args, df_mom=df_mom, go_back_ranges=[6,12,24,36,48,60,72], squeeze=False)
 
-    output_filename_result = os.path.join(Path(args.quant_dataset).parent, "optimal_target_percentage.json")
-    with open(output_filename_result, "w", encoding="utf-8") as f:
+    with open(output_filename__opt_target_perc, "w", encoding="utf-8") as f:
         json.dump(end_go_back_length__2__optimal_target_percentage, f, indent=4, sort_keys=True)
-    print(f"Data written to {output_filename_result}")
+    print(f"Data written to {output_filename__opt_target_perc}")
 
     # 1. Construction de la chaîne de caractères (string)
     output_lines = []
@@ -712,12 +718,11 @@ def entry(args):
 
     # 2. Print dans la console
     print(final_string)
-    output_filename_str = os.path.join(Path(args.quant_dataset).parent, "backtest_results.txt")
     # 3. Écriture dans le fichier
-    with open(output_filename_str, "w", encoding="utf-8") as f:
+    with open(output_filename__backtest_results, "w", encoding="utf-8") as f:
         f.write(final_string)
 
 
 if __name__ == "__main__":
-    args = parse_arg()
+    args = _parse_arg()
     entry(args=args)

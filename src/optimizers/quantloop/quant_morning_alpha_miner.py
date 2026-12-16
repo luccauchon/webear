@@ -37,6 +37,7 @@ from argparse import Namespace
 import joblib
 from operator import itemgetter
 from pathlib import Path
+import numpy as np
 # Ignore cet avertissement spécifique lié à sklearn parallel
 warnings.filterwarnings("ignore", category=UserWarning, module="sklearn.utils.parallel")
 warnings.filterwarnings("ignore", message="The least populated class in y has only")
@@ -92,6 +93,7 @@ class TopNEnsembleModel:
         return self.n_models_
 
     def get_adjusted_strike_price(self, a_price):
+        assert getattr(self.args, "style_execution", "option_credit_spread_style") == "option_credit_spread_style"
         # reprise de la méthode build_df
         round_method = lambda x: x
         if self.args.seuil_pos > 1:
@@ -102,6 +104,9 @@ class TopNEnsembleModel:
 
     def get_et1_et2(self):
         return self.args.et1, self.args.et2
+
+    def get_st1_st2(self):
+        return self.args.st1, self.args.st2
 
     def fit(self, X, y, top_models_df, model_factory):
         """
@@ -131,8 +136,8 @@ class TopNEnsembleModel:
         y_arr = np.asarray(y)
         self.classes_ = np.unique(y_arr)
 
-        if len(self.classes_) != 2:
-            raise ValueError("TopNEnsembleModel est conçu pour une classification binaire.")
+        #if len(self.classes_) != 2:
+        #    raise ValueError("TopNEnsembleModel est conçu pour une classification binaire.")
 
         # Par convention, la classe positive est la dernière classe (ex: 1 si classes=[0, 1])
         self.positive_class_ = self.classes_[-1]
@@ -359,9 +364,20 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, k):
                 # On recharge le tuple et on réaffecte chaque variable dans le même ordre
                 pipe, X_train_sub, y_train, tscv, scoring, features_str, model_name, combo_list, alpha = pickle.load(memoire)
 
-            cv_scores = cross_val_score(pipe, X_train_sub, y_train, cv=tscv, scoring='f1_weighted', n_jobs=1)
-            mean_cv_f1 = cv_scores.mean()
-            std_cv_f1 = cv_scores.std()
+            # for i, (tr, te) in enumerate(tscv.split(X_train_sub)):
+            #     y_tr = y_train.iloc[tr] if hasattr(y_train, "iloc") else y_train[tr]
+            #     classes, counts = np.unique(y_tr, return_counts=True)
+            #     print(f"Fold {i}: n={len(y_tr)} classes={classes} counts={counts}")
+
+            cv_scores = cross_val_score(pipe, X_train_sub, y_train, cv=tscv, scoring='f1_weighted', n_jobs=1, error_score=np.nan)
+            # Calculate mean/std ignoring NaNs from failed folds
+            if np.isnan(cv_scores).all():
+                # If all folds failed (e.g., target is completely uniform in this timespan)
+                mean_cv_f1 = 0.0
+                std_cv_f1 = 0.0
+            else:
+                mean_cv_f1 = np.nanmean(cv_scores)
+                std_cv_f1 = np.nanstd(cv_scores)
 
             adjusted_score = mean_cv_f1 - (alpha * std_cv_f1)
 
@@ -428,7 +444,8 @@ def parse_arguments():
                         help="1 si la cible est: MinLow  > (Open * seuil)  pour <option_credit_spread_style>"
                              "0 si la cible est: MaxHigh < (Open * seuil)  pour <option_credit_spread_style>")
     parser.add_argument('--target-definition', type=str, default="open_as_level", choices=["open_as_level", "last_morning_close_as_level", "last_morning_vwap_as_level"], help="Définition de la cible à utiliser")
-    parser.add_argument("--n-split", type=float, default=0.90, help="Train/Test split ratio (default: 0.90).")
+    parser.add_argument('--style-execution', type=str, default="option_credit_spread_style", choices=["option_credit_spread_style", "trader_style"], help="Définition du mode d'exécution à utiliser")
+    parser.add_argument("--n-split", "--train-ratio", type=float, default=0.90, help="Train/Test split ratio (default: 0.90).")
 
     # Sélection des features
     parser.add_argument('--limit-feature-dim', type=int, default=10, help="Nombre min de features à utiliser. Plus petit == plus de combinaisons à évaluer.")
@@ -640,6 +657,9 @@ def build_df(df, args, generate_for_realtime=False):
         # 'Morning_Close',
         # 'Morning_VWAP',
     ]
+    style_execution = getattr(args, "style_execution", "option_credit_spread_style")
+    target_definition, str_target_def = getattr(args, "target_definition", "open_as_level"), ""
+    if getattr(args, "verbose", True): print(f"Execution Style: {style_execution}   Target Definition: {target_definition}")
     if getattr(args, "verbose", True): print(f"X is: Features computed from {heure_debut_str} and {heure_fin_str} and from previous days")
     if generate_for_realtime:
         X = daily_df[feature_cols].copy()
@@ -656,8 +676,6 @@ def build_df(df, args, generate_for_realtime=False):
     round_method = lambda x: x
     if seuil_pos > 1:    round_method = round_price_for_call_credit_spread
     elif seuil_pos < 1 : round_method = round_price_for_put_credit_spread
-    style_execution = getattr(args, "style_execution", "option_credit_spread_style")
-    target_definition, str_target_def = getattr(args, "target_definition", "open_as_level"), ""
     if style_execution == "option_credit_spread_style":
         assert 0.9 < seuil_pos < 1.1
         if "open_as_level" == target_definition:
@@ -673,20 +691,28 @@ def build_df(df, args, generate_for_realtime=False):
         assert str_target_def is not None
         if 1 == strict_sup:
             daily_df['target'] = (min_low_15ish_16ish.reindex(daily_df.index) > seuil_calcule).astype(int)
+            if getattr(args, "verbose", True): print(f"Y is: There is a MIN-LOW value between {time_15ish} and {time_16ish} that is '>' than {str_target_def} * {seuil_pos}")
         else:
             daily_df['target'] = (max_high_15ish_16ish.reindex(daily_df.index) < seuil_calcule).astype(int)
+            if getattr(args, "verbose", True): print(f"Y is: There is a MAX-HIGH value between {time_15ish} and {time_16ish} that is '<' than {str_target_def} * {seuil_pos}")
     if style_execution == "trader_style":
-        assert seuil_pos < .1
-        if "last_morning_close_as_level" == target_definition:
-            seuil_calcule = df_morning__last_vwap_value.reindex(daily_df.index) + (df_morning__last_vwap_value.reindex(daily_df.index) * seuil_pos)
+        assert -.1 < seuil_pos < .1
+        if "last_morning_vwap_as_level" == target_definition:
+            str_target_def = "Daily Morning VWAP Close"
+            seuil_calcule  = df_morning__last_vwap_value.reindex(daily_df.index) + (df_morning__last_vwap_value.reindex(daily_df.index) * seuil_pos)
+        elif "last_morning_close_as_level" == target_definition:
+            str_target_def = "Daily Morning Close"
+            seuil_calcule  = df_morning__last_close_value.reindex(daily_df.index) + (df_morning__last_close_value.reindex(daily_df.index) * seuil_pos)
         else: assert False
         if 1 == strict_sup:
+            assert seuil_pos > 0.
             daily_df['target'] = (max_high_15ish_16ish.reindex(daily_df.index) > seuil_calcule).astype(int)
+            if getattr(args, "verbose", True): print(f"Y is: There is a value between {time_15ish} and {time_16ish} that is '>' than {str_target_def} + {seuil_pos}*{str_target_def}")
         else:
+            assert seuil_pos < 0.
             daily_df['target'] = (min_low_15ish_16ish.reindex(daily_df.index) < seuil_calcule).astype(int)
-
+            if getattr(args, "verbose", True): print(f"Y is: There is a value between {time_15ish} and {time_16ish} that is '<' than {str_target_def} + {seuil_pos}*{str_target_def}")
     daily_df = daily_df.dropna(subset=feature_cols + ['target'])
-    if getattr(args, "verbose", True): print(f"Y is: There is a value between {time_15ish} and {time_16ish} that is {'>' if 1 == strict_sup else '<'} {str_target_def} * {seuil_pos}")
 
     experience_str_desc = ""
     if style_execution == "option_credit_spread_style":
@@ -704,7 +730,7 @@ def build_df(df, args, generate_for_realtime=False):
     y = daily_df['target'].copy()
 
     # Split temporel strict
-    split_idx = int(len(daily_df) * float(args.n_split))
+    split_idx = int(len(daily_df) * float(getattr(args, "n_split", 0.9)))
 
     X_train, X_test = X.iloc[:split_idx].copy(), X.iloc[split_idx:].copy()
     y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
@@ -738,11 +764,11 @@ def entry(args):
     # ---------------------------------------------------------
     #
     # ---------------------------------------------------------
-    if args.realtime:
+    if getattr(args, "realtime", False):
         return run_realtime(modelfile=args.modelfile, verbose=getattr(args, "verbose", True), daily_df_precomputed=getattr(args, "daily_df_precomputed", None))
 
     print(f"Command Line: {command_line}")
-    df = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"realtime": args.realtime})
+    df = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"realtime": getattr(args, "realtime", False)})
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -758,6 +784,13 @@ def entry(args):
     X, y, X_train, X_test, y_train, y_test, feature_cols, experience_str_desc = itemgetter(
         "X", "y", "X_train", "X_test", "y_train", "y_test", "feature_cols", "experience_str_desc"
     )(data)
+
+    # Si l'expérience existe, on quitte.
+    if os.path.exists(args.output_dir):
+        for a_file in os.listdir(args.output_dir):
+            if experience_str_desc in a_file:
+                print(f"Expérience {a_file} déjà présente. On quitte.")
+                return None
 
     train_t1, train_t2 = X_train.index[0].strftime('%Y-%m-%d'), X_train.index[-1].strftime('%Y-%m-%d')
     test_t1, test_t2   = X_test.index[0].strftime('%Y-%m-%d'), X_test.index[-1].strftime('%Y-%m-%d')
@@ -778,7 +811,7 @@ def entry(args):
         return {
             'LogisticRegression': ('scaled', LogisticRegression(random_state=42, max_iter=1000)),
             'RandomForest': ('raw', RandomForestClassifier(n_estimators=50, max_depth=5, random_state=42, n_jobs=1)),
-            'SVM': ('scaled',CalibratedClassifierCV(estimator=SVC(kernel='rbf', C=1.0, random_state=42, class_weight="balanced"),ensemble=False)),
+            # 'SVM': ('scaled',CalibratedClassifierCV(estimator=SVC(kernel='rbf', C=1.0, random_state=42, class_weight="balanced"),ensemble=False)),
             'GradientBoosting': ('raw', GradientBoostingClassifier(n_estimators=50, learning_rate=0.05, max_depth=3, random_state=42)),
             'ExtraTrees': ("raw",ExtraTreesClassifier(n_estimators=100,max_depth=8,random_state=42,n_jobs=1,)),
             #'HistGradientBoosting': ("raw", HistGradientBoostingClassifier(max_iter=100,learning_rate=0.05,max_depth=3,random_state=42, early_stopping=True,),),
@@ -1009,12 +1042,17 @@ def entry(args):
         final_top_n_model = TopNEnsembleModel(threshold=0.5, command_line=command_line, args=args, test_f1_score=float(agg_test_f1),
                                               train_test_dates={"train_dates":(train_t1, train_t2), "test_dates":(test_t1, test_t2)})
 
-        final_top_n_model.fit(
-            X=X,
-            y=y,
-            top_models_df=top_n,
-            model_factory=_get_models_for_ensemble
-        )
+        try:
+            final_top_n_model.fit(
+                X=X,
+                y=y,
+                top_models_df=top_n,
+                model_factory=_get_models_for_ensemble
+            )
+        except ValueError as ee:
+            print(ee)
+            print("Espérons que les autres modèles fonctionneront")
+            continue
 
         ensemble_filename = os.path.join(
             args.output_dir,

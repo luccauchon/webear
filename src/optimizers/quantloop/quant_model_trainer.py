@@ -136,7 +136,7 @@ def _parse_arguments():
     )
     model_grp.add_argument(
         "--scorer", "-sc", type=str, default="F0.5",
-        choices=["F0.5", "F", "F2"],
+        choices=["F0.25", "F0.5", "F", "F2"],
         help="Metric used for hyperparameter optimization and evaluation."
     )
     model_grp.add_argument(
@@ -440,6 +440,7 @@ def entry_point(args):
         feat_cols = setup_to_use['features']
 
         if verbose: print(f"Beta    Priorite    Philosophie\n"
+              f"0.25    Precision   'Je ne veux pas me tromper quand j\'investis.'\n"
               f"0.5     Precision   'Je ne veux pas me tromper quand j\'investis.'\n"
               f"1.0     Equilibre   'Je veux un bon melange de fiabilite et d\'opportunites.'\n"
               f"2.0     Rappel      'Je ne veux surtout pas rater une hausse du marche.")
@@ -644,7 +645,9 @@ def entry_point(args):
 
         tscv = TimeSeriesSplit(n_splits=5)
         scoring_sl1, scoring_sl2 = None, None
-        if the_scorer == 'F0.5':
+        if the_scorer == 'F0.25':
+            scoring_sl1, scoring_sl2 = make_scorer(fbeta_score, beta=0.25, zero_division=0), fbeta_score
+        elif the_scorer == 'F0.5':
             scoring_sl1, scoring_sl2 = make_scorer(fbeta_score, beta=0.5, zero_division=0), fbeta_score
         elif the_scorer == 'F2':
             scoring_sl1, scoring_sl2 = make_scorer(fbeta_score, beta=2, zero_division=0), fbeta_score
@@ -673,7 +676,9 @@ def entry_point(args):
 
         test_preds = best_model.predict(X_test_scaled)
         test_score = -99.
-        if the_scorer == 'F0.5':
+        if the_scorer == 'F0.25':
+            test_score = scoring_sl2(y_test_final, test_preds, beta=0.25, zero_division=0)
+        elif the_scorer == 'F0.5':
             test_score = scoring_sl2(y_test_final, test_preds, beta=0.5, zero_division=0)
         elif the_scorer == 'F2':
             test_score = scoring_sl2(y_test_final, test_preds, beta=2, zero_division=0)
