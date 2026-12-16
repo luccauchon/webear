@@ -14,6 +14,7 @@ except:
     # Add the current directory to sys.path
     sys.path.insert(0, str(parent_dir))
     from version import sys__name, sys__version
+from constants import QUANT_V1_MODELS_DIRECTORY
 import time
 from argparse import Namespace
 from multiprocessing import freeze_support, Lock, Process, Queue, Value
@@ -292,7 +293,7 @@ def entry():
     # HISTORIAN
     historian__output_dir, historian__accumulator = HISTORIAN_ARGUS, []
     # QUANT
-    quant__models_dir = r"D:\Finance\compiled_models\taurus\v1\2026.10.22\quant\miner1__credit_spread_2_fast"
+    quant__models_dir = QUANT_V1_MODELS_DIRECTORY
     assert os.path.exists(quant__models_dir)
     def _extraire_quant_parameters_from_filename(output_directory):
         quant_st2, quant_seuil_pos = [], []

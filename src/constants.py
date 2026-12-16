@@ -44,6 +44,7 @@ if IS_RUNNING_MAC:
     BASE_FORECAST_DIR = r"/Users/luccauchon/WORK/data"
     BASE_YFINANCE_1MIN_DAILY_SERIALIZER_DIR = r"/Users/luccauchon/WORK/data/daily"
     BASE_YFINANCE_30MIN_DAILY_SERIALIZER_DIR = r"/Users/luccauchon/WORK/data/daily_30minutes"
+    BASE_FINANCE_COMPILED_MODELS = r"/Users/luccauchon/WORK/compiled_models"
 # Ensure the directory exists (optional, but helpful if you're writing later)
 os.makedirs(str(BASE_YFINANCE_DIR), exist_ok=True)
 TAURUS_V1_BASE_DIRECTORY                = os.path.join(BASE_FINANCE_COMPILED_MODELS, "taurus", "v1")
@@ -65,6 +66,7 @@ TRADINGVIEW_CSV    = os.path.join(TRADINGVIEW_BASEDIR, "csv")
 TRADINGVIEW_DF_MES = os.path.join(TRADINGVIEW_BASEDIR, "joblib", "df_MES1!_fusionne.joblib")
 TRADINGVIEW_DF_MNQ = os.path.join(TRADINGVIEW_BASEDIR, "joblib", "df_MNQ1!_fusionne.joblib")
 SUPERTREND_DEFAULT_MODEL       = os.path.join(TAURUS_V2_BASE_DIRECTORY, "supertrend", "__n_optuna_trials2002__train_test_split0.9__trim_start_n6464__variance_penalty_factor1__")
+QUANT_V1_MODELS_DIRECTORY      = os.path.join(TAURUS_V1_BASE_DIRECTORY, "2026.10.22", "quant", "miner1__credit_spread_2_fast")
 MY_TICKERS = [
     "^XSP", "^GSPC", "^VIX", "^VVIX", "^SKEW", "^VIX1D", "^VIX9D", "^VIX3M", "^VIX6M", "^VVIX", "^VIX1Y", "SPY", "QQQ",
     "AAPL", "ADBE", "AFRM", "AMD", "AMZN",
