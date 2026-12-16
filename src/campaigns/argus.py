@@ -208,12 +208,18 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, _jjj):
                                 fichier_log.write("\n" + "=" * 80 + "\n")
                                 fichier_log.write(f"{datetime.now()}")
                                 fichier_log.write(f"Màj des fichiers stats.json et win_rate.json @ {datetime.now()} \n")
-                                fichier_log.write("\n" + "=" * 80 + "\n")
                             except Exception as eeee:
                                 print(eeee)
                                 traceback.print_exc()
                         quant_morning_beta_miner(args=Namespace(realtime=False, ticker=v["ticker"], st1="", st2="", et1="", et2="", seuil_pos="", models_dir="", nb_worker=v["nb_worker"],
                                                                 extract_experiences_configuration=v["models_dir"]))
+                        with open("traces.txt", "a", encoding="utf-8") as fichier_log:
+                            try:
+                                fichier_log.write(f"Done @ {datetime.now()} \n")
+                                fichier_log.write("\n" + "=" * 80 + "\n")
+                            except Exception as eeee:
+                                print(eeee)
+                                traceback.print_exc()
                     else:
                         # Trouver la valeur maximale strictement inférieure à 'maintenant'
                         st2 = max((h for h in v["quant__st2"] if h <= datetime.now().strftime('%H:%M')), default=None)
