@@ -14,6 +14,21 @@ Nouveauté v3 : méthode d'optimisation "min-trend" (--rolling-function min-tren
     médiane >= N barres ET fraction de tendances courtes <= --max-short-trend-frac.
   - min_trend_bars = 0 (défaut) => comportement STRICTEMENT identique à la v2
     (les anciens modèles JSON restent compatibles).
+
+Nouveauté v3.1 : méthode d'optimisation "trend-respect" (--rolling-function trend-respect)
+  - Un WIN n'est plus un trade gagnant mais une TENDANCE dont la ligne SuperTrend est
+    "respectée" sur >= --trend-respect-frac (défaut 0.90 = 90%) de sa durée (en barres) :
+      * bull (ligne VERTE = support, tracée SOUS les prix)  : barre respectée si Low  >= ligne ;
+      * bear (ligne ROUGE = résistance, tracée AU-DESSUS des prix) : barre respectée si High <= ligne.
+    Le jugement porte sur la BARRE ENTIÈRE (High/Low) : le Close est toujours du bon côté
+    par construction du SuperTrend, sinon le critère serait trivialement 100%.
+  - Score = taux de tendances gagnantes sur les folds TSCV (+ 0.10 * respect moyen,
+    - pénalité de variance). Seuls st_period / st_multiplier sont optimisés ; les autres
+    paramètres gardent leurs défauts (le modèle JSON reste compatible avec tous les modes).
+  - --min-trend-bars est OPTIONNEL ici : si >= 2, les tendances évaluées sont les CONFIRMÉES
+    (filtre causal partagé backtest/realtime/plot => chaque tendance évaluée dure >= N barres) ;
+    si 0/1, les tendances BRUTES sont évaluées.
+  - --min-trends-per-fold : nb minimal de tendances complètes par fold (défaut 5).
 """
 try:
     from version import sys__name, sys__version
@@ -271,11 +286,11 @@ def confirm_trend_direction(direction: np.ndarray, min_trend_bars: int) -> dict:
     return {"direction": out_dir, "age": out_age, "candidate": out_cand, "count": out_cnt}
 
 
-def completed_trend_lengths(direction: np.ndarray) -> list:
+def completed_trend_runs(direction: np.ndarray) -> list:
     """
-    Longueurs (en barres) des tendances COMPLÈTES : runs de direction constante
-    non-nulle, en excluant le premier run (censuré à gauche : la tendance a pu
-    commencer avant les données) et le dernier (censuré à droite : encore en cours).
+    NEW v3.1 : runs (start_idx, end_idx) des tendances COMPLÈTES : runs de direction
+    constante non-nulle, en excluant le premier run (censuré à gauche : la tendance a
+    pu commencer avant les données) et le dernier (censuré à droite : encore en cours).
     """
     d = np.asarray(direction, dtype=int)
     if len(d) == 0 or not (d != 0).any():
@@ -284,8 +299,16 @@ def completed_trend_lengths(direction: np.ndarray) -> list:
     starts = np.concatenate(([0], idx))
     ends = np.concatenate((idx - 1, [len(d) - 1]))
     runs = [(int(s), int(e)) for s, e in zip(starts, ends) if d[s] != 0]
-    runs = runs[1:-1] if len(runs) > 2 else []
-    return [e - s + 1 for s, e in runs]
+    return runs[1:-1] if len(runs) > 2 else []
+
+
+def completed_trend_lengths(direction: np.ndarray) -> list:
+    """
+    Longueurs (en barres) des tendances COMPLÈTES : runs de direction constante
+    non-nulle, en excluant le premier run (censuré à gauche : la tendance a pu
+    commencer avant les données) et le dernier (censuré à droite : encore en cours).
+    """
+    return [e - s + 1 for s, e in completed_trend_runs(direction)]
 
 
 def compute_trend_stats(direction: np.ndarray, min_trend_bars: int) -> dict:
@@ -337,6 +360,127 @@ def print_trend_stats(title: str, direction: np.ndarray, min_trend_bars: int, ma
         if max_short_frac is not None:
             ok, reason = trend_constraint_ok(stats, min_trend_bars, max_short_frac)
             print(f"  contrainte min-trend : {'✅ PASS' if ok else '❌ REJECT — ' + reason}")
+    return stats
+
+
+# ----------------------------------------------------------------------------
+# NEW v3.1 : "trend-respect" — la ligne ST est-elle respectée par >= 90% des barres ?
+# ----------------------------------------------------------------------------
+def trend_respect_records(high: np.ndarray, low: np.ndarray, st_line: np.ndarray,
+                          direction: np.ndarray, min_trend_bars: int = 0) -> list:
+    """
+    Pour chaque tendance COMPLÈTE (runs complets de `direction`, premiers/derniers
+    runs censurés exclus), mesure la fraction de barres qui RESPECTENT la ligne ST :
+      - bull (direction = +1, ligne VERTE = support SOUS les prix) :
+        barre respectée si Low >= ligne (toute la barre reste au-dessus du support) ;
+      - bear (direction = -1, ligne ROUGE = résistance AU-DESSUS des prix) :
+        barre respectée si High <= ligne (toute la barre reste sous la résistance).
+
+    NB : le Close est toujours du bon côté par construction du SuperTrend
+    (direction[i] = +1 ssi close[i] >= st[i]) => juger sur le Close donnerait
+    trivialement 100%. Le critère porte donc sur la BARRE ENTIÈRE (High/Low).
+
+    `direction` peut être la direction BRUTE ou CONFIRMÉE (min_trend_bars >= 2).
+    En mode confirmé, les barres de fin de tendance où la ligne brute a déjà flippé
+    mais pas encore confirmé comptent comme violations (visibles sur le graphique :
+    la ligne verte passe au-dessus du prix, ou la rouge en dessous).
+
+    min_trend_bars >= 2 : les tendances plus courtes que ce seuil sont ignorées
+    (en mode confirmé, la garantie >= N barres est déjà assurée par construction).
+    """
+    high = np.asarray(high, dtype=float)
+    low = np.asarray(low, dtype=float)
+    st_line = np.asarray(st_line, dtype=float)
+    d = np.asarray(direction, dtype=int)
+    thr = max(1, int(min_trend_bars or 0))
+    records = []
+    for s, e in completed_trend_runs(d):
+        length = e - s + 1
+        if length < thr:
+            continue
+        side = int(d[s])
+        line = st_line[s:e + 1]
+        if side == 1:
+            ok = (low[s:e + 1] >= line)
+        else:
+            ok = (high[s:e + 1] <= line)
+        ok = ok & np.isfinite(line)
+        n_ok = int(ok.sum())
+        records.append({"start": s, "end": e, "length": length, "side": side,
+                        "respected_bars": n_ok, "respect_frac": n_ok / length})
+    return records
+
+
+def summarize_trend_respect(records: list, respect_frac: float) -> dict:
+    """
+    Agrège les records de respect : une tendance est un WIN si respect_frac >= seuil
+    (défaut 0.90). win_rate = fraction de tendances gagnantes (le nouvel objectif).
+    """
+    thr = float(respect_frac)
+    n = len(records)
+    if n == 0:
+        return {"n_trends": 0, "n_wins": 0, "win_rate": 0.0, "mean_respect": 0.0,
+                "median_respect": 0.0, "min_respect": 0.0, "mean_len": 0.0,
+                "median_len": 0.0, "n_bull": 0, "n_bear": 0, "bull_win_rate": 0.0,
+                "bear_win_rate": 0.0, "respect_threshold": thr}
+    fr = np.asarray([r["respect_frac"] for r in records], dtype=float)
+    ln = np.asarray([r["length"] for r in records], dtype=float)
+    wins = fr >= (thr - 1e-12)
+    is_bull = np.asarray([r["side"] == 1 for r in records], dtype=bool)
+    n_bull = int(is_bull.sum())
+    n_bear = n - n_bull
+    return {
+        "n_trends": n, "n_wins": int(wins.sum()), "win_rate": float(wins.mean()),
+        "mean_respect": float(fr.mean()), "median_respect": float(np.median(fr)),
+        "min_respect": float(fr.min()), "mean_len": float(ln.mean()),
+        "median_len": float(np.median(ln)), "n_bull": n_bull, "n_bear": n_bear,
+        "bull_win_rate": float(wins[is_bull].mean()) if n_bull > 0 else 0.0,
+        "bear_win_rate": float(wins[~is_bull].mean()) if n_bear > 0 else 0.0,
+        "respect_threshold": thr,
+    }
+
+
+def trend_respect_frame_stats(df: pd.DataFrame, params: dict, respect_frac: float,
+                              end_range: tuple = None) -> dict:
+    """
+    Statistiques de respect de la ligne ST sur les tendances COMPLÈTES de df.
+      - min_trend_bars >= 2 => tendances CONFIRMÉES (filtre causal, comme backtest/plot) ;
+        sinon tendances BRUTES.
+      - end_range = (lo, hi) => ne garde que les tendances se TERMINANT dans [lo, hi]
+        (utilisé par les folds TSCV : seules les tendances nouvellement complétées
+        dans la fenêtre de validation sont comptées — 100% causal, aucun lookahead).
+    """
+    p = {**default_params(), **(params or {})}
+    mtb = int(p.get("min_trend_bars", 0) or 0)
+    st_df = supertrend(df, period=int(p["st_period"]), multiplier=float(p["st_multiplier"]))
+    direction = st_df["Direction"].to_numpy()
+    if mtb > 1:
+        direction = confirm_trend_direction(direction, mtb)["direction"]
+    records = trend_respect_records(
+        high=st_df["High"].to_numpy(dtype=float),
+        low=st_df["Low"].to_numpy(dtype=float),
+        st_line=st_df["SuperTrend"].to_numpy(dtype=float),
+        direction=direction, min_trend_bars=mtb)
+    if end_range is not None:
+        lo, hi = int(end_range[0]), int(end_range[1])
+        records = [r for r in records if lo <= r["end"] <= hi]
+    return summarize_trend_respect(records, respect_frac)
+
+
+def print_trend_respect_stats(title: str, stats: dict) -> dict:
+    """Affiche un tableau compact du respect de la ligne ST (nouvel objectif)."""
+    print("\n" + "=" * 80)
+    print(f"📐 {title}")
+    print("=" * 80)
+    if stats["n_trends"] == 0:
+        print("  Aucune tendance complète mesurable.")
+        return stats
+    thr = stats["respect_threshold"]
+    print(f"  completed trends : {stats['n_trends']}  (bull {stats['n_bull']} / bear {stats['n_bear']})")
+    print(f"  WINS (respect >= {thr:.0%} des barres) : {stats['n_wins']} / {stats['n_trends']}  ->  win rate {stats['win_rate']:.2%}")
+    print(f"  respect fraction : mean={stats['mean_respect']:.2%}  median={stats['median_respect']:.2%}  min={stats['min_respect']:.2%}")
+    print(f"  trend length     : mean={stats['mean_len']:.1f}  median={stats['median_len']:.1f} bars")
+    print(f"  win rate bull    : {stats['bull_win_rate']:.2%}   |   win rate bear : {stats['bear_win_rate']:.2%}")
     return stats
 
 
@@ -532,6 +676,32 @@ def load_model(filepath: str):
     known = set(default_params())
     params = {k: v for k, v in model.items() if k in known}
     return params, args, model["command_line"], model
+
+
+def extract_model_metrics(model: dict) -> dict:
+    """
+    NEW v3.1 : extrait les métriques TRAIN/TEST sauvegardées dans le modèle JSON
+    (train_stats / test_stats) sous forme de dict plat :
+      train_winrate, train_density, test_winrate, test_density.
+    Compatibilité : champs absents ou non numériques => 0.0 (anciens modèles).
+    """
+    model = model or {}
+    train_stats = model.get("train_stats") or {}
+    test_stats = model.get("test_stats") or {}
+
+    def _safe_float(d: dict, key: str) -> float:
+        try:
+            v = float(d.get(key, 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+        return v if np.isfinite(v) else 0.0
+
+    return {
+        "train_winrate": _safe_float(train_stats, "win_rate"),
+        "train_density": _safe_float(train_stats, "density"),
+        "test_winrate": _safe_float(test_stats, "win_rate"),
+        "test_density": _safe_float(test_stats, "density"),
+    }
 
 
 def backtest_credit_spreads(df: pd.DataFrame, params: dict, risk_free: float, div_yield: float, strike_step: float, cost_per_spread: float) -> dict:
@@ -776,7 +946,7 @@ def explain_params(params: dict):
         "use_vol_filter": ("Use Volatility Filter", "Filter based on ATR % rank to avoid extreme vol regimes."),
         "vol_rank_min": ("Vol Rank Min", "Min percentile rank of current volatility."),
         "vol_rank_max": ("Vol Rank Max", "Max percentile rank of current volatility."),
-        "min_trend_bars": ("Minimum Trend Length (bars) — v3", "User constraint (NOT optimized). A SuperTrend flip is only accepted after N consecutive bars in the new direction => every accepted trend lasts >= N bars (no 2-bar spurious trends). Applies to entries AND opposite-signal exits, in backtest and realtime. 0/1 = disabled (v2 behavior)."),
+        "min_trend_bars": ("Minimum Trend Length (bars) — v3", "User constraint (NOT optimized). A SuperTrend flip is only accepted after N consecutive bars in the new direction => every accepted trend lasts >= N bars (no 2-bar spurious trends). Applies to entries AND opposite-signal exits, in backtest and realtime. 0/1 = disabled (v2 behavior). In 'trend-respect' mode, the evaluated trends are the CONFIRMED ones (>= N bars) when this is >= 2."),
     }
     print("\n" + "=" * 80)
     print("🧠 DETAILED EXPLANATION OF OPTIMIZED PARAMETERS")
@@ -788,7 +958,7 @@ def explain_params(params: dict):
 
 
 # ----------------------------------------------------------------------------
-# Objectifs Optuna (TSCV partagé + Walk-Forward + NEW min-trend)
+# Objectifs Optuna (TSCV partagé + Walk-Forward + min-trend + NEW trend-respect)
 # ----------------------------------------------------------------------------
 def _tscv_fold_score(params: dict, df: pd.DataFrame, _args, trial: "optuna.Trial") -> float:
     """Scoring TSCV commun (identique v2) — utilisé par tscv_objective ET min_trend_objective."""
@@ -892,6 +1062,74 @@ def min_trend_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float
     return _tscv_fold_score(params, df, _args, trial)
 
 
+def trend_respect_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
+    """
+    NEW v3.1 : objectif "trend-respect".
+
+    Un WIN = une tendance COMPLÈTE dont la ligne SuperTrend est respectée par
+    >= --trend-respect-frac (défaut 0.90 = 90%) de ses barres :
+      * bull (ligne VERTE = support, SOUS les prix)      : Low  >= ligne ;
+      * bear (ligne ROUGE = résistance, AU-DESSUS des prix) : High <= ligne.
+    Le jugement porte sur la BARRE ENTIÈRE (High/Low) : le Close est toujours du
+    bon côté par construction du SuperTrend, le critère serait sinon trivialement 100%.
+
+    --min-trend-bars (OPTIONNEL) : si >= 2, les tendances évaluées sont les CONFIRMÉES
+    (machine à états causale partagée avec backtest/realtime/plot) => chaque tendance
+    évaluée dure >= N barres. Les barres de fin de tendance où la ligne brute a déjà
+    flippé mais pas encore confirmé comptent comme violations (elles sont visibles
+    sur le graphique : la ligne verte passe au-dessus du prix, ou la rouge en dessous).
+    Si 0/1 : les tendances BRUTES sont évaluées (utiliser --min-trend-bars >= 2 est
+    recommandé pour éviter qu'une multitude de micro-tendances trivialement
+    "respectées" ne gonfle artificiellement le win rate).
+
+    Score par fold TSCV (tendances se TERMINANT dans la fenêtre de validation,
+    calculées sur le préfixe expandant => 100% causal) :
+        fold_score = win_rate des tendances + 0.10 * respect moyen
+    Score final = moyenne des folds - variance_penalty_factor * écart-type.
+    Un fold avec moins de --min-trends-per-fold tendances complètes rejette le trial (-1.0).
+
+    Seuls st_period / st_multiplier sont explorés ; les autres paramètres restent
+    aux défauts (le modèle JSON reste compatible avec realtime/ploty/staty/parity).
+    """
+    mtb = int(getattr(_args, "min_trend_bars", 0) or 0)
+    respect_frac = float(getattr(_args, "trend_respect_frac", 0.90))
+    min_trends = max(1, int(getattr(_args, "min_trends_per_fold", 5)))
+
+    params = {**default_params(),
+              "st_period": trial.suggest_int("st_period", 8, 25),
+              "st_multiplier": trial.suggest_float("st_multiplier", _args.st_multiplier[0], _args.st_multiplier[1]),
+              "min_trend_bars": mtb}
+
+    tscv = TimeSeriesSplit(n_splits=_args.n_splits)
+    fold_scores, fold_counts, fold_win_rates, fold_respects = [], [], [], []
+
+    for train_idx, val_idx in tscv.split(df):
+        eval_df = df.iloc[:val_idx[-1] + 1]
+        stats = trend_respect_frame_stats(eval_df, params, respect_frac,
+                                          end_range=(int(val_idx[0]), int(val_idx[-1])))
+        if stats["n_trends"] < min_trends:
+            trial.set_user_attr("trend_respect_reject",
+                                f"fold with {stats['n_trends']} completed trends (< {min_trends})")
+            return -1.0
+
+        fold_scores.append(stats["win_rate"] + 0.10 * stats["mean_respect"])
+        fold_counts.append(stats["n_trends"])
+        fold_win_rates.append(stats["win_rate"])
+        fold_respects.append(stats["mean_respect"])
+
+    mean_score = float(np.mean(fold_scores))
+    std_score = float(np.std(fold_scores))
+    final_score = mean_score - _args.variance_penalty_factor * std_score
+
+    trial.set_user_attr("mean_score", mean_score)
+    trial.set_user_attr("std_score", std_score)
+    trial.set_user_attr("avg_trends", float(np.mean(fold_counts)))
+    trial.set_user_attr("mean_win_rate", float(np.mean(fold_win_rates)))
+    trial.set_user_attr("mean_respect_frac", float(np.mean(fold_respects)))
+
+    return float(final_score)
+
+
 def walk_forward_objective(trial: "optuna.Trial", df: pd.DataFrame, _args) -> float:
     params = suggest_params(trial, _args)
     params["min_trend_bars"] = int(getattr(_args, "min_trend_bars", 0) or 0)
@@ -957,11 +1195,25 @@ def check_robustness(df: pd.DataFrame, best_params: dict, n_perturbations, _args
     print("🛡️ TEST DE ROBUSTESSE DES PARAMÈTRES (Perturbation)")
     print("=" * 80)
     # NB : min_trend_bars est une CONTRAINTE utilisateur : jamais perturbée.
+    # v3.1 : en mode trend-respect, le score de robustesse utilise la MÊME définition
+    # du win que l'objectif (respect de la ligne), pas le PnL des trades.
+    respect_mode = getattr(_args, "rolling_function", "tscv") == "trend-respect"
+    respect_frac = float(getattr(_args, "trend_respect_frac", 0.90))
 
-    base_stats = backtest_credit_spreads(df=df, params=best_params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
-    base_score = base_stats["win_rate"] + 0.15 * float(np.tanh(base_stats["avg_roi"]))
-    print(f"Score de base (Win Rate + ROI pondéré) : {base_score:.4f}")
-    print(f"  -> Win Rate: {base_stats['win_rate']:.2%} | Avg ROI: {base_stats['avg_roi']:.2%}")
+    def _score(d: pd.DataFrame, prms: dict):
+        if respect_mode:
+            rs = trend_respect_frame_stats(d, prms, respect_frac)
+            return rs["win_rate"] + 0.10 * rs["mean_respect"], rs
+        s = backtest_credit_spreads(df=d, params=prms, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
+        return s["win_rate"] + 0.15 * float(np.tanh(s["avg_roi"])), s
+
+    base_score, base_detail = _score(df, best_params)
+    if respect_mode:
+        print(f"Score de base (Trend-Respect Win Rate + respect moyen pondéré) : {base_score:.4f}")
+        print(f"  -> Respect Win Rate: {base_detail['win_rate']:.2%} | Respect moyen: {base_detail['mean_respect']:.2%}")
+    else:
+        print(f"Score de base (Win Rate + ROI pondéré) : {base_score:.4f}")
+        print(f"  -> Win Rate: {base_detail['win_rate']:.2%} | Avg ROI: {base_detail['avg_roi']:.2%}")
 
     perturbed_scores = []
     for i in range(n_perturbations):
@@ -974,8 +1226,7 @@ def check_robustness(df: pd.DataFrame, best_params: dict, n_perturbations, _args
             if key in perturbed_params:
                 perturbed_params[key] = max(1, perturbed_params[key] + np.random.randint(-2, 3))
 
-        stats = backtest_credit_spreads(df=df, params=perturbed_params, risk_free=getattr(_args, "risk_free_rate", 0.035), div_yield=getattr(_args, "dividend_yield", 0.013), strike_step=getattr(_args, "strike_step", 5.0), cost_per_spread=getattr(_args, "cost_per_spread", 0.5))
-        score = stats["win_rate"] + 0.15 * float(np.tanh(stats["avg_roi"]))
+        score, _ = _score(df, perturbed_params)
         perturbed_scores.append(score)
 
     mean_perturbed = np.mean(perturbed_scores)
@@ -1007,6 +1258,9 @@ def optimization(df: pd.DataFrame, _args):
             "--rolling-function min-trend requiert --min-trend-bars >= 2 "
             "(ex: --min-trend-bars 5 pour interdire les tendances de moins de 5 barres)."
         )
+    respect_frac = float(getattr(_args, "trend_respect_frac", 0.90))
+    if _args.rolling_function == "trend-respect" and not (0.0 < respect_frac <= 1.0):
+        raise ValueError("--trend-respect-frac doit être dans (0, 1] (ex: 0.90 pour 90%).")
 
     timeframe_name, bars_per_year, seconds_per_bar = detect_timeframe(df)
     print(f"📊 Detected timeframe: {timeframe_name} ({bars_per_year:.1f} bars/year)")
@@ -1026,9 +1280,16 @@ def optimization(df: pd.DataFrame, _args):
     print(f"N-splits: {_args.n_splits}  Variance Penalty Factor: {_args.variance_penalty_factor}")
     print(f"Minimum trades per fold: {_args.min_trades_per_fold}")
     print(f"Number of optuna trials: {_args.n_optuna_trials}")
+    print(f"ST Multipliers: {_args.st_multiplier}")
     print(f"Min trend bars (confirmation filter): {mtb} {'(ON — every accepted trend >= ' + str(mtb) + ' bars)' if mtb > 1 else '(OFF — v2 behavior)'}")
     if _args.rolling_function == "min-trend":
         print(f"Min-trend hard constraint: median raw trend >= {mtb} bars AND short-trend fraction <= {getattr(_args, 'max_short_trend_frac', 0.30):.2%} (>= {MIN_TRENDS_FOR_CONSTRAINT} completed trends)")
+    if _args.rolling_function == "trend-respect":
+        print(f"Trend-respect objective: une tendance est un WIN si >= {respect_frac:.0%} de ses barres respectent la ligne ST "
+              f"(bull: Low >= ligne VERTE (support) ; bear: High <= ligne ROUGE (résistance) — barre entière High/Low).")
+        print(f"Trend-respect trends evaluated: {'CONFIRMED (>= ' + str(mtb) + ' bars)' if mtb > 1 else 'RAW'} | "
+              f"min completed trends per fold: {max(1, int(getattr(_args, 'min_trends_per_fold', 5)))} | "
+              f"optimized params: st_period / st_multiplier only")
 
     if _args.rolling_function == "tscv":
         _str_obj_fct = "TSCV"
@@ -1045,6 +1306,11 @@ def optimization(df: pd.DataFrame, _args):
 
         def objective(trial: "optuna.Trial") -> float:
             return min_trend_objective(trial=trial, df=train_df, _args=_args)
+    elif _args.rolling_function == "trend-respect":
+        _str_obj_fct = f"TSCV + Trend-Respect (line respected >= {respect_frac:.0%} of bars)"
+
+        def objective(trial: "optuna.Trial") -> float:
+            return trend_respect_objective(trial=trial, df=train_df, _args=_args)
     else:
         raise ValueError(f"Unknown rolling function: {_args.rolling_function}")
 
@@ -1060,11 +1326,17 @@ def optimization(df: pd.DataFrame, _args):
             print("💡 Min-trend : la contrainte est peut-être trop stricte. Essayez de baisser --min-trend-bars, "
                   "d'augmenter --max-short-trend-frac, ou d'élargir la plage --st-multiplier (un multiplicateur "
                   "plus élevé produit naturellement des tendances plus longues).")
+        if _args.rolling_function == "trend-respect":
+            print("💡 Trend-respect : essayez de baisser --min-trends-per-fold, de baisser --trend-respect-frac, "
+                  "de baisser --min-trend-bars, ou d'élargir la plage --st-multiplier.")
         return study
 
     best_trial = max(valid_trials, key=lambda t: t.value)
     # min_trend_bars est une contrainte utilisateur (hors espace suggéré) : on la réinjecte.
-    best_params = {**best_trial.params, "min_trend_bars": mtb}
+    # v3.1 : trend-respect n'explore que st_period/st_multiplier => default_params() complète
+    # les autres paramètres (le modèle reste compatible avec tous les modes). Sans effet
+    # sur les autres modes (suggest_params couvre déjà toutes les clés).
+    best_params = {**default_params(), **best_trial.params, "min_trend_bars": mtb}
 
     print("\n" + "=" * 80)
     print("🏆 BEST PARAMS FOUND")
@@ -1106,6 +1378,19 @@ def optimization(df: pd.DataFrame, _args):
         print("✅ SUCCÈS : Le modèle se généralise bien aux données non vues.")
     print("=" * 80)
 
+    # --- v3.1 : statistiques de RESPECT de la ligne (le WIN du nouvel objectif).
+    respect_stats_saved = {}
+    if _args.rolling_function == "trend-respect":
+        respect_stats_saved["train"] = print_trend_respect_stats(
+            "TRAIN — TREND-RESPECT (objectif optimisé)", trend_respect_frame_stats(train_df, best_params, respect_frac))
+        respect_stats_saved["test"] = print_trend_respect_stats(
+            "TEST (OOS) — TREND-RESPECT", trend_respect_frame_stats(test_df, best_params, respect_frac))
+        tr_w = respect_stats_saved["train"]["win_rate"]
+        te_w = respect_stats_saved["test"]["win_rate"]
+        respect_drop = (tr_w - te_w) / tr_w if tr_w > 0 else 0.0
+        print(f"\n  Baisse du respect win rate (Train -> Test) : {respect_drop:.2%}"
+              + ("  ⚠️ surajustement possible" if respect_drop > 0.15 else "  ✅ stable"))
+
     if getattr(_args, "plot", False):
         plot_test_trades(test_df, test_stats["trades"], best_params, ticker=_args.ticker, timeframe_name=timeframe_name)
 
@@ -1116,6 +1401,9 @@ def optimization(df: pd.DataFrame, _args):
 
     raw_dir_full = supertrend(df, period=int(best_params["st_period"]), multiplier=float(best_params["st_multiplier"]))["Direction"].to_numpy()
     trend_stats_saved["full_raw"] = compute_trend_stats(raw_dir_full, mtb)
+    if _args.rolling_function == "trend-respect":
+        respect_stats_saved["full"] = print_trend_respect_stats(
+            "FULL — TREND-RESPECT", trend_respect_frame_stats(df, best_params, respect_frac))
 
     model_to_save = {**best_params, "args": vars(_args), "command_line": _args.command_line, "train_start": train_df.index[0], "train_end": train_df.index[-1], "test_start": test_df.index[0], "test_end": test_df.index[-1], "test_stats": test_stats}
     model_to_save["test_stats"]["trades"] = []
@@ -1124,11 +1412,16 @@ def optimization(df: pd.DataFrame, _args):
     model_to_save["full_stats"] = full_stats
     model_to_save["full_stats"]["trades"] = []
     model_to_save["trend_stats"] = trend_stats_saved
+    if respect_stats_saved:
+        model_to_save["trend_respect_stats"] = respect_stats_saved
     output_dir = getattr(_args, "output_dir", "super_trend_indicator__models")
     os.makedirs(output_dir, exist_ok=True)
     _str_partname = (f"trainwr{train_stats['win_rate']:.6f}_trainden{train_stats['density']:.6f}_"
                      f"testwr{test_stats['win_rate']:.6f}_testden{test_stats['density']:.6f}_"
                      f"dte{int(model_to_save['dte']):02d}_stm{float(model_to_save['st_multiplier']):09.6f}_mtb{mtb:02d}")
+    if _args.rolling_function == "trend-respect" and "test" in respect_stats_saved:
+        _str_partname += (f"_trw{respect_stats_saved['train']['win_rate']:.6f}"
+                          f"_tstw{respect_stats_saved['test']['win_rate']:.6f}")
     abs_path = os.path.abspath(os.path.join(output_dir, f"sti__{_str_partname}__{datetime.now().strftime('%Y%m%d_%H%M%S')}__.json"))
     model_path = ("\\\\?\\" + abs_path) if os.name == "nt" else abs_path
     with open(model_path, 'w') as f:
@@ -1145,7 +1438,7 @@ def optimization(df: pd.DataFrame, _args):
 # ----------------------------------------------------------------------------
 # Realtime Prediction Function
 # ----------------------------------------------------------------------------
-def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = False):
+def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = False, model_metrics=None):
     """
     Cœur temps réel SUR UN DATAFRAME (dernière bougie close = décision).
     Partagé par realtime() (données live) et verify_realtime_parity() (préfixes
@@ -1159,15 +1452,44 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
     Différences volontaires vs backtest (mode live) :
       - pas de sortie forcée "end_of_data" sur la dernière bougie ;
       - entrée permise sur la dernière bougie (les données live continuent).
+
+    NEW : chaque dict retourné contient aussi la tendance COURANTE :
+      - "trend"      : "bull" (ligne ST verte) / "bear" (ligne ST rouge) / "none".
+                       Source = signal_direction (tendance CONFIRMÉE), exactement
+                       celle qui colore la ligne verte/rouge sur les graphiques.
+      - "trend_bars" : nombre de barres depuis le début de cette tendance
+                       (= trend_age ; >= min_trend_bars si le filtre est actif).
+      - "min-trend-bars" : valeur du filtre min_trend_bars, ajoutée uniquement
+                       si disponible dans les paramètres (modèles v3 ; absente
+                       pour les modèles v2 qui ne définissent pas ce paramètre).
+
+    NEW v3.1 : chaque dict retourné contient AUSSI les métriques du modèle
+    sauvegardé (dict plat passé via `model_metrics`, voir extract_model_metrics()) :
+      - "train_winrate" / "train_density" : win rate & densité IN-SAMPLE ;
+      - "test_winrate"  / "test_density"  : win rate & densité OUT-OF-SAMPLE.
+    Si `model_metrics` est absent (appel direct sans modèle), valeurs 0.0.
     """
+    # NEW v3.1 : métriques train/test du modèle, présentes dans TOUS les dict retournés.
+    _mm = model_metrics or {}
+    metrics_info = {
+        "train_winrate": float(_mm.get("train_winrate", 0.0) or 0.0),
+        "train_density": float(_mm.get("train_density", 0.0) or 0.0),
+        "test_winrate": float(_mm.get("test_winrate", 0.0) or 0.0),
+        "test_density": float(_mm.get("test_density", 0.0) or 0.0),
+    }
+
     df = prepare_df(df)
     if len(df) < 2:
-        return {"action": "none", "reason": "insufficient_history"}
+        out = {"action": "none", "reason": "insufficient_history", "trend": "none", "trend_bars": 0, **metrics_info}
+        if "min_trend_bars" in (params or {}):
+            out["min-trend-bars"] = int((params or {}).get("min_trend_bars") or 0)
+        return out
 
     timeframe_name, bars_per_year, seconds_per_bar = detect_timeframe(df)
 
     p = {**default_params(), **(params or {})}
     mtb = int(p.get("min_trend_bars", 0) or 0)
+    mtb_available = "min_trend_bars" in (params or {})
     warmup = compute_warmup(timeframe_name, bars_per_year, p)  # source unique partagée backtest/live
     feat = build_backtest_frame(df, p, bars_per_year)
     n = len(feat)
@@ -1176,7 +1498,16 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
         if verbose:
             print(f"⚠️ Attention: Seulement {n} bougies fournies. Il en faudrait au moins {warmup} "
                   f"(warmup identique au backtest). Aucun signal fiable possible.")
-        return {"action": "none", "reason": "insufficient_history"}
+        # NEW : feat est déjà calculé => on rapporte quand même la tendance affichée
+        # (ligne verte/rouge) et son âge, même si l'historique est insuffisant pour trader.
+        _lb = feat.iloc[-1]
+        _sd = int(_lb["signal_direction"])
+        _ta = int(_lb["trend_age"])
+        _label = "bull" if _sd == 1 else ("bear" if _sd == -1 else "none")
+        out = {"action": "none", "reason": "insufficient_history", "trend": _label, "trend_bars": _ta, **metrics_info}
+        if mtb_available:
+            out["min-trend-bars"] = mtb
+        return out
 
     last_bar = feat.iloc[-1]
     if pd.isna(last_bar["SuperTrend"]) or int(last_bar["Direction"]) == 0:
@@ -1193,6 +1524,13 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
     rsi = float(last_bar["rsi"]) if pd.notna(last_bar["rsi"]) else 50.0
     iv = float(last_bar["iv"]) if pd.notna(last_bar["iv"]) else 0.20
     sigma = iv if (np.isfinite(iv) and iv > 0.0) else 0.20
+
+    # Tendance courante (celle de la ligne ST verte/rouge du graphique) + son âge.
+    # "bull" = ligne verte, "bear" = ligne rouge, "none" = aucune tendance confirmée.
+    trend_label = "bull" if sig_direction == 1 else ("bear" if sig_direction == -1 else "none")
+    trend_info = {"trend": trend_label, "trend_bars": int(trend_age)}
+    if mtb_available:
+        trend_info["min-trend-bars"] = mtb
 
     if verbose:
         print("\n" + "=" * 60)
@@ -1211,6 +1549,9 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
                 print(f"⏳ Pending flip       : {'BULL' if pend_dir == 1 else 'BEAR'} {pend_cnt}/{mtb} barres — pas encore confirmé")
         print(f"⚡ Current RSI        : {rsi:.2f}")
         print(f"🌊 Current IV (Scaled): {sigma:.2%}")
+        if model_metrics:
+            print(f"📚 Model stats        : TRAIN wr={metrics_info['train_winrate']:.2%} den={metrics_info['train_density']:.2%} | "
+                  f"TEST wr={metrics_info['test_winrate']:.2%} den={metrics_info['test_density']:.2%}")
 
     dates = feat.index
     close = feat["Close"].astype(float).to_numpy()
@@ -1329,7 +1670,7 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
 
         roi = pnl / last_exit["max_loss"] if last_exit["max_loss"] > 0.0 else 0.0
         out = {"action": "exit", "exit_value": exit_value, "pnl": pnl, "roi": roi,
-               "days_held_cal": elapsed_cal_days, **last_exit}
+               "days_held_cal": elapsed_cal_days, **last_exit, **trend_info, **metrics_info}
         if position is not None and opened_at == n - 1:
             out["reenter"] = position
         if verbose:
@@ -1361,7 +1702,7 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
             print(f"  🏁 Exit Target      : {exit_days} calendar days (ou flip opposé confirmé)")
             print(f"  📏 Trend age        : {position['trend_age_at_entry']} barres" + (f" (min requis: {mtb})" if mtb > 1 else ""))
             print("=" * 60)
-        return {"action": "enter", **position}
+        return {"action": "enter", **position, **trend_info, **metrics_info}
 
     # 3) Position simulée toujours ouverte.
     if position is not None:
@@ -1380,7 +1721,7 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
             print("  ℹ️ Le backtest n'ouvrirait PAS de nouvelle position ici (position déjà ouverte).")
             print("=" * 60)
         return {"action": "hold", "days_held": elapsed_cal_days, "exit_value": exit_value,
-                "unrealized_pnl": unrealized_pnl, **position}
+                "unrealized_pnl": unrealized_pnl, **position, **trend_info, **metrics_info}
 
     # 4) Aucun setup.
     if verbose:
@@ -1392,20 +1733,26 @@ def realtime_from_df(df: pd.DataFrame, params: dict, _args, verbose: bool = Fals
         print("=" * 60)
     return {"action": "none", "allow_bull": allow_bull, "allow_bear": allow_bear,
             "bull_filters": bool(bull_f[-1]), "bear_filters": bool(bear_f[-1]),
-            "trend_pending_dir": pend_dir, "trend_pending_count": pend_cnt}
+            "trend_pending_dir": pend_dir, "trend_pending_count": pend_cnt, **trend_info, **metrics_info}
 
 
-def realtime(filepath: str, current_args=None):
+def realtime(filepath: str, current_args=None, prefetched_df=None):
     """
     Wrapper live : charge le modèle + les données du factory, puis délègue au
     cœur realtime_from_df() (partagé avec le test de parité).
+    NEW v3.1 : transmet les métriques train/test du modèle (train_winrate,
+    train_density, test_winrate, test_density) au dict retourné.
     """
     loaded = load_model(filepath)
     if loaded is None:  # fichier absent -> sortie propre (pas de crash d'unpack)
         return None
-    best_params, _args, command_line, _ = loaded
+    best_params, _args, command_line, model = loaded
+    model_metrics = extract_model_metrics(model)
     verbose = getattr(current_args, "verbose", False)
-    data = factory_load_data(_dataset_id=_args.dataset_id, _ticker=_args.ticker, _args={"remove_multi_index": True, "realtime": True})
+    if prefetched_df is None:
+        data = factory_load_data(_dataset_id=_args.dataset_id, _ticker=_args.ticker, _args={"remove_multi_index": True, "realtime": True})
+    else:
+        data = prefetched_df.copy()
     df = prepare_df(data)
     if getattr(current_args, "clip_n", 0) > 0:
         df = df.iloc[0:-current_args.clip_n].copy()
@@ -1423,7 +1770,7 @@ def realtime(filepath: str, current_args=None):
                 )
 
     if verbose: print(f"Command Line: {command_line}")
-    return realtime_from_df(df, best_params, _args, verbose=verbose)
+    return realtime_from_df(df, best_params, _args, verbose=verbose, model_metrics=model_metrics)
 
 
 # ----------------------------------------------------------------------------
@@ -1445,7 +1792,8 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     """
     loaded = load_model(filepath)
     assert loaded is not None
-    params, _args, command_line, _ = loaded
+    params, _args, command_line, model = loaded
+    model_metrics = extract_model_metrics(model)
 
     if current_args is not None:
         strict = ["ticker", "dataset_id", "strike_step", "contract_multiplier", "risk_free_rate", "dividend_yield"]
@@ -1477,7 +1825,7 @@ def verify_realtime_parity(df: pd.DataFrame, filepath: str, step: int = 1, curre
     n_exit_mism = 0
     mismatches = []
     for t in range(100, len(df) - 1, max(1, int(step))):
-        r = realtime_from_df(df.iloc[:t + 1], params, _args, verbose=False)
+        r = realtime_from_df(df.iloc[:t + 1], params, _args, verbose=False, model_metrics=model_metrics)
         n_checked += 1
 
         # --- Entrée : 'enter' OU 'exit' avec 'reenter' ---
@@ -1769,10 +2117,12 @@ def parse_args():
     opt_group.add_argument(
         "--rolling-function",
         type=str,
-        choices=["walk-forward", "tscv", "min-trend"],
+        choices=["walk-forward", "tscv", "min-trend", "trend-respect"],
         default="tscv",
         help="Fonction objectif pour Optuna : 'walk-forward' (fenêtres glissantes), 'tscv' (TimeSeriesSplit), "
-             "ou 'min-trend' (NEW : TSCV + contrainte DURE de longueur minimale des tendances — requiert --min-trend-bars >= 2)."
+             "'min-trend' (TSCV + contrainte DURE de longueur minimale des tendances — requiert --min-trend-bars >= 2), "
+             "ou 'trend-respect' (NEW : un WIN = une tendance dont la ligne ST est respectée par >= --trend-respect-frac "
+             "de ses barres ; optimise st_period/st_multiplier ; --min-trend-bars optionnel)."
     )
     opt_group.add_argument(
         "--min-trend-bars",
@@ -1782,7 +2132,8 @@ def parse_args():
              "0/1 = désactivé (comportement v2). Si >= 2 : un flip SuperTrend n'est confirmé qu'après N barres consécutives "
              "dans la nouvelle direction => toute tendance acceptée dure >= N barres (anti-tendances-parasites de 2 jours). "
              "Appliqué aux entrées ET aux sorties sur flip opposé, en backtest comme en realtime, et sauvegardé dans le modèle. "
-             "Avec --rolling-function min-trend, sert aussi de seuil à la contrainte statistique dure sur les tendances brutes."
+             "Avec --rolling-function min-trend, sert aussi de seuil à la contrainte statistique dure sur les tendances brutes. "
+             "Avec --rolling-function trend-respect (OPTIONNEL), les tendances évaluées sont les CONFIRMÉES (>= N barres)."
     )
     opt_group.add_argument(
         "--max-short-trend-frac",
@@ -1791,6 +2142,23 @@ def parse_args():
         help="Mode 'min-trend' uniquement : fraction maximale tolérée de tendances BRUTES complètes plus courtes que "
              "--min-trend-bars (0.0 = aucune tolérance). Le trial est aussi rejeté si la médiane des longueurs de "
              "tendances brutes est < --min-trend-bars, ou s'il y a moins de 5 tendances complètes."
+    )
+    opt_group.add_argument(
+        "--trend-respect-frac",
+        type=float,
+        default=0.90,
+        help="Mode 'trend-respect' uniquement : fraction minimale des barres d'une tendance qui doivent RESPECTER la "
+             "ligne SuperTrend pour que la tendance soit un WIN (défaut 0.90 = 90%%). Bull (ligne verte = support SOUS "
+             "les prix) : barre respectée si Low >= ligne. Bear (ligne rouge = résistance AU-DESSUS des prix) : barre "
+             "respectée si High <= ligne. Jugé sur la BARRE ENTIÈRE (High/Low) : le Close est toujours du bon côté "
+             "par construction du SuperTrend, le critère serait sinon trivialement 100%%."
+    )
+    opt_group.add_argument(
+        "--min-trends-per-fold",
+        type=int,
+        default=5,
+        help="Mode 'trend-respect' uniquement : nombre minimal de tendances COMPLÈTES (se terminant dans la fenêtre "
+             "de validation) par fold pour qu'un trial soit valide. Sinon le trial est rejeté (-1.0)."
     )
     opt_group.add_argument(
         "--n-optuna-trials",
@@ -1808,7 +2176,7 @@ def parse_args():
         "--n-splits",
         type=int,
         default=5,
-        help="Nombre de splits/folds pour la validation croisée temporelle (TSCV / min-trend) ou Walk-Forward."
+        help="Nombre de splits/folds pour la validation croisée temporelle (TSCV / min-trend / trend-respect) ou Walk-Forward."
     )
     opt_group.add_argument(
         "--min-trades-per-fold",
@@ -1880,7 +2248,7 @@ def entry(args):
         return results_of_optimization
 
     elif getattr(args, "realtime", False) or "realtime" == getattr(args, "mode", None):
-        results_of_realtime = realtime(filepath=args.filepath, current_args=args)
+        results_of_realtime = realtime(filepath=args.filepath, current_args=args, prefetched_df=getattr(args, "prefetched_df", None))
         return results_of_realtime
 
     elif getattr(args, "verify_parity", False):

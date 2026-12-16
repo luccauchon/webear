@@ -29,6 +29,7 @@ BASE_YFINANCE_30MIN_DAILY_SERIALIZER_DIR = rf"{THE_DRIVE}:\Finance\data\daily_30
 BASE_YFINANCE_DIR                        = rf"{THE_DRIVE}:\Finance\data\yfinance"
 BASE_FORECAST_DIR                        = rf"{THE_DRIVE}:\Finance\data\forecast"
 HISTORIAN_ARGUS                          = rf"{THE_DRIVE}:\Finance\data\historian\argus"
+TRADINGVIEW_BASEDIR                      = rf"{THE_DRIVE}:\Finance\data\tradingview"
 if IS_RUNNING_ON_CASIR:
     BASE_YFINANCE_DIR                       = "/gpfs/groups/gc014b/cj3272/experiences/yfinance"
     BASE_FORECAST_DIR                       = "/gpfs/groups/gc014b/cj3272/experiences/forecast"
@@ -60,7 +61,10 @@ FYAHOO_GITHUB_DIRECTORY        = os.path.join(str(BASE_YFINANCE_DIR), "yfdataset
 MOOMOO__PROXY_SPX_FILENAME     = r"D:\Finance\data\moomoo\proxy_for_spx\2026.09.01\df_proxy_spx_moomoo.parquet"
 # Constants
 NB_WORKERS = os.cpu_count()
-
+TRADINGVIEW_CSV    = os.path.join(TRADINGVIEW_BASEDIR, "csv")
+TRADINGVIEW_DF_MES = os.path.join(TRADINGVIEW_BASEDIR, "joblib", "df_MES1!_fusionne.joblib")
+TRADINGVIEW_DF_MNQ = os.path.join(TRADINGVIEW_BASEDIR, "joblib", "df_MNQ1!_fusionne.joblib")
+SUPERTREND_DEFAULT_MODEL       = os.path.join(TAURUS_V2_BASE_DIRECTORY, "supertrend", "__n_optuna_trials2002__train_test_split0.9__trim_start_n6464__variance_penalty_factor1__")
 MY_TICKERS = [
     "^XSP", "^GSPC", "^VIX", "^VVIX", "^SKEW", "^VIX1D", "^VIX9D", "^VIX3M", "^VIX6M", "^VVIX", "^VIX1Y", "SPY", "QQQ",
     "AAPL", "ADBE", "AFRM", "AMD", "AMZN",
@@ -130,3 +134,5 @@ Exclusion totale de responsabilité. En lisant ce courriel, vous reconnaissez qu
 class WEBEARStyle:
     BOLD = '\033[1m'
     END = '\033[0m'
+
+

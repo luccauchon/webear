@@ -60,21 +60,28 @@ def entry():
     ###########################################################################
     nb_worker = 6
     _g_kwargs = {"dataset_id": "day", "ticker": "^GSPC", "st_multiplier": (2, 2), "dte": (5, 21), "trim_start_n": 6464,
-                 "n_optuna_trials": 2000, "train_test_split": 0.9, "n_splits": 5, "rolling_function": "tscv", "min_trades_per_fold": 12, "variance_penalty_factor": 1,
+                 "n_optuna_trials": 2002, "train_test_split": 0.9, "n_splits": 5, "rolling_function": "tscv", "variance_penalty_factor": 1,
                  "output_dir": "optimization_lot"}
 
     ###########################################################################
     #
     ###########################################################################
-    _g_kwargs.update({"output_dir": f"optimization__n_optuna_trials{_g_kwargs['n_optuna_trials']}__train_test_split{_g_kwargs['train_test_split']}"})
+    _g_kwargs.update({"output_dir": f"__"
+                                    f"n_optuna_trials{_g_kwargs['n_optuna_trials']}__"
+                                    f"train_test_split{_g_kwargs['train_test_split']}__"
+                                    f"trim_start_n{_g_kwargs['trim_start_n']}__"
+                                    f"variance_penalty_factor{_g_kwargs['variance_penalty_factor']}__"
+                                    f""})
     data_from_workers = []
     # Construction des cas à traiter
     use_cases = []
-    for _rf in ["walk-forward", "tscv"]:
-        for _min_trades_per_fold in [12, 6, 8, 10, 15, 18, 20, 24]:
-            for _st_multiplier in [(2,2), (0.5,0.5), (1,1), (2,3), (2,4)]:
-                for _dte in [(5, 21), (20, 20), ]:
-                    use_cases.append(_g_kwargs | {"optimize": True, "rolling_function": _rf, "min_trades_per_fold": _min_trades_per_fold, "st_multiplier": _st_multiplier, "dte": _dte})
+    for _rf in ["walk-forward", "tscv", "min-trend", "trend-respect"]:
+        for _min_trades_per_fold in [5, 10, 20, 40]:
+            for _st_multiplier in [(2,2), (0., 0.), (0.5,0.5), (1,1), (2,3), (2,4)]:
+                for _dte in [(5, 21), (20, 20), (15, 15), (10, 10), (5, 5), (2, 2)]:
+                    for _min_trend_bars in [0, 5, 10, 20]:
+                        use_cases.append(_g_kwargs | {"optimize": True, "rolling_function": _rf, "min_trades_per_fold": _min_trades_per_fold,
+                                                      "st_multiplier": _st_multiplier, "dte": _dte, "min_trend_bars": _min_trend_bars})
     # Variables partagées
     use_cases__shared, master_cmd__shared = Queue(), Value("i", 0)
     out__shared = [Queue(1) for k in range(0, nb_worker)]
