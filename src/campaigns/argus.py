@@ -320,8 +320,8 @@ def entry():
 
     if starter_auth["activer_console"]: clean_console()
     argus__information_displayed = {}  # Data used to create and update the display
-    use_cases__shared, master_cmd__shared = Queue(65536), Value("i", 0)
-    out__shared = [Queue(65536) for k in range(0, argus__nb_worker)]
+    use_cases__shared, master_cmd__shared = Queue(), Value("i", 0)
+    out__shared = [Queue() for k in range(0, argus__nb_worker)]
     # Lancement des workers
     for k in range(0, argus__nb_worker):
         p = Process(target=_worker_processor, args=(use_cases__shared, master_cmd__shared, out__shared[k], k, ))
