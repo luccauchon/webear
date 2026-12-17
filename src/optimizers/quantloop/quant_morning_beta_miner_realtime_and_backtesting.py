@@ -85,27 +85,31 @@ def _realtime(ticker, st1, st2, et1, et2, seuil_pos, models_dir, verbose):
     win_rate = win_rate[0]
     #######################################################################
     # Niveau de référence du strike : selon target_definition du modèle
-    #   - open_as_level              : Daily Open (comportement historique)
-    #   - last_morning_vwap_as_level : dernier VWAP de la fenêtre st1->st2
+    #   - open_as_level               : Daily Open (comportement historique)
+    #   - last_morning_vwap_as_level  : dernier VWAP de la fenêtre st1->st2
+    #   - last_morning_close_as_level : dernier Close de la fenêtre st1->st2
     #######################################################################
     target_definition = getattr(best_model_pcs.args, "target_definition", "open_as_level")
     assert getattr(best_model_ccs.args, "target_definition", "open_as_level") == target_definition
-    assert target_definition in ["open_as_level", "last_morning_vwap_as_level"], f"target_definition non supporté: {target_definition}"
-    if "last_morning_vwap_as_level" == target_definition:
+    assert target_definition in ["open_as_level", "last_morning_vwap_as_level", "last_morning_close_as_level"], f"target_definition non supporté: {target_definition}"
+    if target_definition in ("last_morning_vwap_as_level", "last_morning_close_as_level"):
         st1_morning, st2_morning = best_model_pcs.get_st1_st2()
         assert best_model_ccs.get_st1_st2() == (st1_morning, st2_morning)
-        # En realtime, la fenêtre matinale doit être TERMINÉE, sinon le VWAP est partiel (strike biaisé)
+        # En realtime, la fenêtre matinale doit être TERMINÉE, sinon le niveau est partiel (strike biaisé)
         heure_fin_fenetre = datetime.strptime(str(st2_morning), "%H:%M").time()
         if df_dernier_jour.index[-1].time() < heure_fin_fenetre:
             if verbose: print(f"[REALTIME] Fenêtre matinale {st1_morning}->{st2_morning} incomplète "
                               f"(dernière barre: {df_dernier_jour.index[-1]}). Aucun signal.")
             return {"action": "PASS", "strike_price": None, "win_rate": win_rate}
-        prix_reference = _compute_last_morning_vwap(df_dernier_jour, st1_morning, st2_morning)
+        if "last_morning_vwap_as_level" == target_definition:
+            prix_reference = _compute_last_morning_vwap(df_dernier_jour, st1_morning, st2_morning)
+        else:  # last_morning_close_as_level
+            prix_reference = _compute_last_morning_close(df_dernier_jour, st1_morning, st2_morning)
         if prix_reference is None or not np.isfinite(prix_reference):
-            if verbose: print(f"[REALTIME] VWAP matinal non calculable pour {date_derniere_journee} "
-                              f"(volume nul / fenêtre absente). Aucun signal.")
+            if verbose: print(f"[REALTIME] Niveau matinal ({target_definition}) non calculable pour {date_derniere_journee} "
+                              f"(volume nul / Close NaN / fenêtre absente). Aucun signal.")
             return {"action": "PASS", "strike_price": None, "win_rate": win_rate}
-        if verbose: print(f"[REALTIME] Last Morning VWAP du {date_derniere_journee} ({st1_morning}->{st2_morning}) : {prix_reference}")
+        if verbose: print(f"[REALTIME] {target_definition} du {date_derniere_journee} ({st1_morning}->{st2_morning}) : {prix_reference}")
     else:
         prix_reference = open_derniere_journee
     assert best_model_ccs.get_adjusted_strike_price(prix_reference) == best_model_pcs.get_adjusted_strike_price(prix_reference)
@@ -309,6 +313,22 @@ def _compute_last_morning_vwap(df_jour, st1, st2):
     return float(vwap.iloc[-1])
 
 
+def _compute_last_morning_close(df_jour, st1, st2):
+    """
+    Dernier Close de la fenêtre d'analyse matinale [st1, st2] pour UNE journée.
+    Reproduit le calcul fait dans build_df() de quant_morning_alpha_miner.py :
+        valeur retenue = dernière valeur valide du Close  (== groupby['close'].last())
+    Même bornage que _compute_last_morning_vwap : between_time(st1, st2) est inclusif
+    aux deux extrémités (la barre de st2 est donc comprise).
+    Retourne None si le Close n'est pas calculable (fenêtre vide / Close NaN).
+    """
+    df_morning = df_jour.between_time(st1, st2)
+    if df_morning.empty: return None
+    closes = df_morning["Close"].dropna()
+    if closes.empty: return None
+    return float(closes.iloc[-1])
+
+
 def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared, out__shared):
     # Attendre le Go du master
     while True:
@@ -373,18 +393,25 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
         #print(f"Toujours la même valeur parce que même seuil_pos")
         #######################################################################
         # Niveau de référence du strike : selon target_definition du modèle
-        #   - open_as_level              : Daily Open (comportement historique)
-        #   - last_morning_vwap_as_level : dernier VWAP de la fenêtre st1->st2
+        #   - open_as_level               : Daily Open (comportement historique)
+        #   - last_morning_vwap_as_level  : dernier VWAP de la fenêtre st1->st2
+        #   - last_morning_close_as_level : dernier Close de la fenêtre st1->st2
         #######################################################################
         target_definition = getattr(best_model_pcs.args, "target_definition", "open_as_level")
         assert getattr(best_model_ccs.args, "target_definition", "open_as_level") == target_definition
-        assert target_definition in ["open_as_level", "last_morning_vwap_as_level"], f"target_definition non supporté: {target_definition}"
+        assert target_definition in ["open_as_level", "last_morning_vwap_as_level", "last_morning_close_as_level"], f"target_definition non supporté: {target_definition}"
         if "last_morning_vwap_as_level" == target_definition:
             st1_morning, st2_morning = best_model_pcs.get_st1_st2()
             assert best_model_ccs.get_st1_st2() == (st1_morning, st2_morning)
             prix_reference = _compute_last_morning_vwap(df_dernier_jour, st1_morning, st2_morning)
             if prix_reference is None or not np.isfinite(prix_reference): continue  # VWAP non calculable pour cette journée
             #print(f"Last Morning VWAP du {date_derniere_journee} ({st1_morning}->{st2_morning}) : {prix_reference}")
+        elif "last_morning_close_as_level" == target_definition:
+            st1_morning, st2_morning = best_model_pcs.get_st1_st2()
+            assert best_model_ccs.get_st1_st2() == (st1_morning, st2_morning)
+            prix_reference = _compute_last_morning_close(df_dernier_jour, st1_morning, st2_morning)
+            if prix_reference is None or not np.isfinite(prix_reference): continue  # Close matinal non calculable pour cette journée
+            #print(f"Last Morning Close du {date_derniere_journee} ({st1_morning}->{st2_morning}) : {prix_reference}")
         else:
             prix_reference = open_derniere_journee
         assert best_model_ccs.get_adjusted_strike_price(prix_reference) == best_model_pcs.get_adjusted_strike_price(prix_reference)
