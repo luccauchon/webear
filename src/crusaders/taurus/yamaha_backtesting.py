@@ -99,10 +99,10 @@ def entry(args):
         actual_win_rate = len(model__2__results["wins"]) / (len(model__2__results["wins"]) + len(model__2__results["losses"]))
         actual_density = (len(model__2__results["wins"]) + len(model__2__results["losses"])) / (len(model__2__results["wins"]) + len(model__2__results["losses"]) + len(model__2__results["passes"]))
         _txt = (
-            f"{BOLD}{CYAN}📊 For {Path(model_path).stem}:{RESET}\n"
-            f"    {GREEN}📈 Win Rate{RESET}   : {BOLD}{actual_win_rate:0.2%}{RESET} ({original_test_win_rate:0.2%})"
-            f"    {BLUE}🧬 Density{RESET}    : {BOLD}{actual_density:0.2%}{RESET}"
-            f"    {YELLOW}📅 Tested for{RESET} : {n_bars} bars, from {last_day} to {first_day}"
+            f"{BOLD}📊 For {Path(model_path).stem}:{RESET}\n"
+            f"    📈 Win Rate{RESET}   : {BOLD}{actual_win_rate:0.2%}{RESET} ({original_test_win_rate:0.2%})"
+            f"    🧬 Density{RESET}    : {BOLD}{actual_density:0.2%}{RESET}"
+            f"    📅 Tested for{RESET} : {n_bars} bars, from {last_day} to {first_day}]"
         )
         if args.verbose: print(_txt)
         dict_results["txt"]["oerh"] = dict_results["txt"]["oerh"] + "\n" + _txt

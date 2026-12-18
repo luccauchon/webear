@@ -141,7 +141,7 @@ def entry(args):
     if trade_detected:
         dct_results = yamaha_backtesting(args=Namespace(retro_bars_n=90, version=version, verbose=False))
         destinataires = GET_EMAILS() if args.production_setup else GET_EMAILS(dev=True)
-        msg_str += f"\n\n{dct_results['txt']['oerh']}"
+        msg_str += f"\n\nBACKTESTING\n{dct_results['txt']['oerh']}"
         send_html_email(destinataires=destinataires, sujet=GET_SUBJECT(f"YAMAHA {version}", args.production_setup), corps=msg_str)
 
 
