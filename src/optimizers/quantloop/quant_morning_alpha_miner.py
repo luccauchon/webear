@@ -445,7 +445,7 @@ def parse_arguments():
                              "0 si la cible est: MaxHigh < (Open * seuil)  pour <option_credit_spread_style>")
     parser.add_argument('--target-definition', type=str, default="open_as_level", choices=["open_as_level", "last_morning_close_as_level", "last_morning_vwap_as_level"], help="Définition de la cible à utiliser")
     parser.add_argument('--style-execution', type=str, default="option_credit_spread_style", choices=["option_credit_spread_style", "trader_style"], help="Définition du mode d'exécution à utiliser")
-    parser.add_argument("--n-split", "--train-ratio", type=float, default=0.90, help="Train/Test split ratio (default: 0.90).")
+    parser.add_argument("--n-split", "--train-ratio", type=float, default=0.85, help="Train/Test split ratio (default: 0.85).")
 
     # Sélection des features
     parser.add_argument('--limit-feature-dim', type=int, default=10, help="Nombre min de features à utiliser. Plus petit == plus de combinaisons à évaluer.")
