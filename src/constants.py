@@ -37,14 +37,14 @@ if IS_RUNNING_ON_CASIR:
 if IS_RUNNING_ON_LINUX_VMWARE:
     BASE_YFINANCE_DIR = "/home/luccauchon/REALTIME/data/yfinance"
     BASE_FORECAST_DIR = "/home/luccauchon/REALTIME/data/forecast"
-if os.getenv("SPECIFIC_BASE_YFINANCE_DIR__WEBEAR") is not None:  # User can override the default directory where to find the data
-    BASE_YFINANCE_DIR = os.getenv("SPECIFIC_BASE_YFINANCE_DIR__WEBEAR")
 if IS_RUNNING_MAC:
     BASE_YFINANCE_DIR = r"/Users/luccauchon/WORK/data/yfdataset"
     BASE_FORECAST_DIR = r"/Users/luccauchon/WORK/data"
     BASE_YFINANCE_1MIN_DAILY_SERIALIZER_DIR = r"/Users/luccauchon/WORK/data/daily"
     BASE_YFINANCE_30MIN_DAILY_SERIALIZER_DIR = r"/Users/luccauchon/WORK/data/daily_30minutes"
     BASE_FINANCE_COMPILED_MODELS = r"/Users/luccauchon/WORK/compiled_models"
+if os.getenv("SPECIFIC_BASE_YFINANCE_DIR__WEBEAR") is not None:  # User can override the default directory where to find the data
+    BASE_YFINANCE_DIR = os.getenv("SPECIFIC_BASE_YFINANCE_DIR__WEBEAR")
 # Ensure the directory exists (optional, but helpful if you're writing later)
 os.makedirs(str(BASE_YFINANCE_DIR), exist_ok=True)
 TAURUS_V1_BASE_DIRECTORY                = os.path.join(BASE_FINANCE_COMPILED_MODELS, "taurus", "v1")
