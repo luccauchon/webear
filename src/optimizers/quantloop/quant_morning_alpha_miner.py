@@ -92,21 +92,21 @@ class TopNEnsembleModel:
     def get_n_models(self):
         return self.n_models_
 
-    def get_adjusted_strike_price(self, a_price, atr14_prev=None):
+    def get_adjusted_strike_price(self, a_price, atr14=None):
         assert getattr(self.args, "style_execution", "option_credit_spread_style") == "option_credit_spread_style"
         # reprise de la méthode build_df
         seuil_pos_atr = getattr(self.args, "seuil_pos_atr", None)
         round_strike = bool(getattr(self.args, "round_strike", True))
         round_method = lambda x: x
         if seuil_pos_atr is not None:
-            if atr14_prev is None:
-                raise ValueError("Modèle entraîné avec --seuil-pos-atr: atr14_prev (ATR-14 Wilder daily de la veille) est requis pour calculer le strike.")
+            if atr14 is None:
+                raise ValueError("Modèle entraîné avec --seuil-pos-atr: atr14 (ATR-14 Wilder des bougies 1-minute de la fenêtre matinale, figé à st2) est requis pour calculer le strike.")
             if round_strike:
                 if seuil_pos_atr > 0:
                     round_method = round_price_for_call_credit_spread
                 elif seuil_pos_atr < 0:
                     round_method = round_price_for_put_credit_spread
-            return int(round_method(float(a_price) + float(seuil_pos_atr) * float(atr14_prev)))
+            return int(round_method(float(a_price) + float(seuil_pos_atr) * float(atr14)))
         if round_strike:
             if self.args.seuil_pos > 1:
                 round_method = round_price_for_call_credit_spread
@@ -452,7 +452,7 @@ def parse_arguments():
 
     # Définition de la cible (target)
     parser.add_argument('--seuil-pos', type=float, default=1., help="Seuil multiplicateur du Daily Open pour la cible. Si >1, arrondi au 5 supérieur et si <1, arrondi au 5 inférieur (voir --round-strike)")
-    parser.add_argument('--seuil-pos-atr', type=float, default=None, help="Si != None, a préséance sur --seuil-pos. Seuil = Niveau (--target-definition) + mult signé * ATR-14 (Wilder, barres daily, valeur de la veille). + au-dessus du niveau, - en dessous.")
+    parser.add_argument('--seuil-pos-atr', type=float, default=None, help="Si != None, a préséance sur --seuil-pos. Seuil = Niveau (--target-definition) + mult signé * ATR-14 (Wilder, bougies 1-minute de la fenêtre matinale st1->st2, figé à st2). + au-dessus du niveau, - en dessous.")
     parser.add_argument('--round-strike', type=str2bool, default=True, help="Arrondir le seuil au multiple de 5 (call: supérieur, put: inférieur) pour <option_credit_spread_style>.")
     parser.add_argument('--et-gt-open', type=int, default=1,
                         help="1 si la cible est: MinLow  > (Open * seuil)  pour <option_credit_spread_style>"
@@ -699,19 +699,21 @@ def build_df(df, args, generate_for_realtime=False):
         elif seuil_pos > 1:    round_method = round_price_for_call_credit_spread
         elif seuil_pos < 1:    round_method = round_price_for_put_credit_spread
 
-    atr14_prev = None
+    atr14_morning = None
     if seuil_pos_atr is not None:
-        # ATR-14 Wilder sur barres daily, figé à la veille (shift 1, aucun lookahead)
-        daily_bars = df.groupby(df.index.date).agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'})
-        prev_close = daily_bars['Close'].shift(1)
-        true_range = pd.concat([
-            daily_bars['High'] - daily_bars['Low'],
-            (daily_bars['High'] - prev_close).abs(),
-            (daily_bars['Low'] - prev_close).abs(),
-        ], axis=1).max(axis=1)
-        atr14_prev = true_range.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().shift(1)
-        # Les jours sans ATR valide sont exclus du dataset, pas étiquetés 0
-        daily_df = daily_df.loc[atr14_prev.reindex(daily_df.index).notna()].copy()
+        # ATR-14 Wilder sur les bougies 1-minute de la fenêtre matinale (st1->st2), figé à st2.
+        # >=14 bougies requises ; la fenêtre en fournit au moins 16 (assert st2 >= 09:45).
+        def _atr14_last(g):
+            prev_c = g['Close'].shift(1)
+            tr = pd.concat([
+                g['High'] - g['Low'],
+                (g['High'] - prev_c).abs(),
+                (g['Low'] - prev_c).abs(),
+            ], axis=1).max(axis=1)
+            return tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1]
+        atr14_morning = df_morning.groupby(df_morning.index.date).apply(_atr14_last, include_groups=False)
+        # Les jours sans ATR valide (<14 bougies matinales) sont exclus du dataset, pas étiquetés 0
+        daily_df = daily_df.loc[atr14_morning.reindex(daily_df.index).notna()].copy()
 
     if "open_as_level" == target_definition:
         str_target_def = "Daily Open"
@@ -726,8 +728,8 @@ def build_df(df, args, generate_for_realtime=False):
 
     if style_execution == "option_credit_spread_style":
         if seuil_pos_atr is not None:
-            seuil_calcule = (niveau + seuil_pos_atr * atr14_prev.reindex(daily_df.index)).apply(round_method)
-            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(prev)"
+            seuil_calcule = (niveau + seuil_pos_atr * atr14_morning.reindex(daily_df.index)).apply(round_method)
+            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(morning)"
         else:
             assert 0.9 < seuil_pos < 1.1
             seuil_calcule = (niveau * seuil_pos).apply(round_method)
@@ -741,8 +743,8 @@ def build_df(df, args, generate_for_realtime=False):
     if style_execution == "trader_style":
         assert target_definition in ("last_morning_close_as_level", "last_morning_vwap_as_level")
         if seuil_pos_atr is not None:
-            seuil_calcule = niveau + seuil_pos_atr * atr14_prev.reindex(daily_df.index)
-            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(prev)"
+            seuil_calcule = niveau + seuil_pos_atr * atr14_morning.reindex(daily_df.index)
+            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(morning)"
             seuil_sign = seuil_pos_atr
         else:
             assert -.1 < seuil_pos < .1
@@ -760,7 +762,7 @@ def build_df(df, args, generate_for_realtime=False):
     daily_df = daily_df.dropna(subset=feature_cols + ['target'])
 
     experience_str_desc = ""
-    seuil_str = f"{seuil_pos}" if seuil_pos_atr is None else f"{seuil_pos_atr}atr"
+    seuil_str = f"{seuil_pos}" if seuil_pos_atr is None else f"{seuil_pos_atr}atr1min"
     if style_execution == "option_credit_spread_style":
         round_str = "" if round_strike else "noround__"
         experience_str_desc = (f"{seuil_str}__{round_str}{heure_debut_str}-{heure_fin_str}__{time_15ish}-{time_16ish}_High_{strict_sup}_Open__"
