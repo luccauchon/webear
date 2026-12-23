@@ -36,8 +36,8 @@ echo "Python utilisé : $("$PYTHON" -c 'import sys; print(sys.executable, sys.ve
 
 # --- Paramètres fixes ---
 workers=128
-featureDim=8
-et1="15:45"
+featureDim=11
+et1="15:59"
 outputDir="quant/miner1__credit_spread_close_level"
 
 # Variables d'environnement
@@ -54,9 +54,9 @@ listeSt2=(
   "12:00" "12:15" "12:30" "12:45"
   "13:00" "13:15" "13:30" "13:45"
   "14:00" "14:15" "14:30" "14:45"
-  "15:00" "15:15" "15:30"
+  "15:00" "15:15" "15:30" "15:45"
 )
-listeSeuil=("0.999" "1.001")
+listeSeuil=("0.9995" "1.0005")
 listeEtGtOpen=(0 1)
 
 # Listes pour accumuler les arguments du second script
