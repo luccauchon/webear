@@ -880,15 +880,6 @@ def entry(args):
                 )
                 bytes_donnees = memoire.getvalue()
 
-
-            # TODO  si l'expérience existe , skip it
-            # args.output_dir
-            # fichiers_trouves = [
-            #     str(fichier) for fichier in Path(args.output_dir).iterdir()
-            #     if fichier.is_file() and experience_str_desc in fichier.name
-            # ]
-            # on a 5 experience: ["top_5", "top_10", "top_50", "top_100", "top_250", ]
-            # if len(fichiers_trouves) < 5:
             use_cases__shared.put(bytes_donnees)
 
     for k in range(0, nb_worker):
