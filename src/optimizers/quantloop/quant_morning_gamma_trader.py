@@ -53,7 +53,6 @@ def _parse_arguments():
 
 
 def entry(args):
-    # TODO precompiler le dataset au debut et le reutiliser partout. Bon aussi pour shipper chez casir.
     ###########################################################################
     # Experiences
     ###########################################################################
