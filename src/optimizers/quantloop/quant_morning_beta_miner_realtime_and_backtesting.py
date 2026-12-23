@@ -213,7 +213,7 @@ def _compute_prediction__trader_style(df_, all_models_, args_):
         models_for_take_profit = get_models_from_parameters(all_models_["seuil_up"],   **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, "seuil_pos": args_.seuil_up,   "et_gt_open": 1})  # "MaxHigh"
         models_for_stop_loss   = get_models_from_parameters(all_models_["seuil_down"], **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, "seuil_pos": args_.seuil_down, "et_gt_open": 0})  # "MinLow"
     elif args_.go_short:
-        pass
+        assert False
     else:
         assert False
     if 0 == len(models_for_take_profit): raise Exception(f"Aucun modèle pour le TAKE PROFIT dans {getattr(args_, 'models_dir', None)}. Revoir les paramètres utilisés.")
