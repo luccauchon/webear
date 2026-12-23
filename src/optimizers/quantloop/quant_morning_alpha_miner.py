@@ -23,7 +23,6 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.svm import SVC
 from sklearn.naive_bayes import GaussianNB
-from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.metrics import f1_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import TimeSeriesSplit, cross_val_score, KFold, StratifiedKFold
@@ -40,6 +39,7 @@ import joblib
 from operator import itemgetter
 from pathlib import Path
 import numpy as np
+import traceback
 # Ignore cet avertissement spécifique lié à sklearn parallel
 warnings.filterwarnings("ignore", category=UserWarning, module="sklearn.utils.parallel")
 warnings.filterwarnings("ignore", message="The least populated class in y has only")
@@ -47,49 +47,10 @@ from sklearn.exceptions import FitFailedWarning
 warnings.filterwarnings("ignore", category=FitFailedWarning)
 
 
-class SingleClassSafeClassifier(BaseEstimator, ClassifierMixin):
-    """
-    Enveloppe un estimateur de classification binaire pour tolérer un jeu d'entraînement
-    mono-classe (une des deux classes absente), sans planter.
-
-    - Au fit, si len(unique(y)) < 2 : prédicteur constant (P(classe observée) = 1),
-      classes_ = [0, 1] et predict_proba à 2 colonnes. Sinon délègue à l'estimateur réel
-      (comportement strictement inchangé sur des données 2 classes).
-    - Expose toujours classes_ et predict_proba 2 colonnes -> cohérent pour l'agrégat
-      médiane/std et l'indexation par classe positive.
-    - Hérite BaseEstimator/ClassifierMixin -> get_params/set_params -> clonable par
-      cross_val_score / Pipeline, et picklable (classe top-level).
-    """
-    def __init__(self, estimator):
-        self.estimator = estimator
-
-    def fit(self, X, y, **fit_params):
-        uniq = np.unique(np.asarray(y))
-        self.classes_ = np.array([0, 1])
-        if len(uniq) < 2:
-            self._is_constant = True
-            self._constant_class = int(uniq[0]) if len(uniq) else 0
-        else:
-            self._is_constant = False
-            self.estimator.fit(X, y, **fit_params)
-            self.classes_ = np.asarray(self.estimator.classes_)
-        return self
-
-    @staticmethod
-    def _n_samples(X):
-        return X.shape[0] if hasattr(X, "shape") else len(X)
-
-    def predict_proba(self, X):
-        if getattr(self, "_is_constant", False):
-            n = self._n_samples(X)
-            p1 = 1.0 if self._constant_class == 1 else 0.0
-            return np.column_stack([np.full(n, 1.0 - p1), np.full(n, p1)])
-        return self.estimator.predict_proba(X)
-
-    def predict(self, X):
-        if getattr(self, "_is_constant", False):
-            return np.full(self._n_samples(X), self._constant_class)
-        return self.estimator.predict(X)
+# Classe définie dans utils (module importable stable) pour que les modèles picklés
+# référencent 'utils.SingleClassSafeClassifier', résolvable par tout chargeur (beta, gamma,
+# argus, player_cdd...) même quand le miner est lancé en script (__main__).
+from utils import SingleClassSafeClassifier
 
 
 class TopNEnsembleModel:
@@ -387,11 +348,21 @@ class TopNEnsembleModel:
         """
         Charge un modèle agrégé depuis le disque.
         """
+        # Compat ascendante : d'anciens modèles ont été picklés alors que SingleClassSafeClassifier
+        # vivait dans le script miner lancé en __main__ (référence '__main__.SingleClassSafeClassifier').
+        # On expose la classe dans __main__/__mp_main__ pour que pickle la résolve, quel que soit le
+        # chargeur (y compris les workers multiprocessing spawn du beta/gamma).
+        for _mod_name in ("__main__", "__mp_main__"):
+            _mod = sys.modules.get(_mod_name)
+            if _mod is not None and not hasattr(_mod, "SingleClassSafeClassifier"):
+                setattr(_mod, "SingleClassSafeClassifier", SingleClassSafeClassifier)
         try:
             model = joblib.load(filepath)
             return model
-        except:
-            return None
+        except Exception as eeee:
+            print(eeee)
+            traceback.print_exc()
+            pass
 
 
 def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, k):

@@ -8,7 +8,7 @@ except ImportError:
     parent_dir = current_dir.parent.parent.parent
     sys.path.insert(0, str(parent_dir))
     from version import sys__name, sys__version
-
+import traceback
 import time
 from utils import str2bool, format_duration, round_price_for_put_credit_spread, round_price_for_call_credit_spread
 from optimizers.quantloop.quant_morning_alpha_miner import entry as entry_quant_morning_alpha_miner
@@ -273,7 +273,9 @@ def _read_models__credit_spread_style(st1, st2, et1, et2, seuil_pos, models_dir,
             try:
                 model = TopNEnsembleModel.load(ensemble_filename)
                 if model is not None: all_models.append((model, ensemble_filename))
-            except Exception:
+            except Exception as eeee:
+                print(eeee)
+                traceback.print_exc()
                 pass  # Pour l'instant.
     return all_models
 
@@ -423,7 +425,7 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
         key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, seuil_pos_atr=seuil_pos_atr)
         all_models = _read_models__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, models_dir=models_dir, seuil_pos_atr=seuil_pos_atr)
         t3 = time.time()
-        if 0 == len(all_models): raise Exception(f"Aucun model! pour st1={st1}, st2={st2}, et1={et1}, et2={et2}, seuil_pos={seuil_pos}, models_dir={models_dir}, seuil_pos_atr={seuil_pos_atr}")
+        if 0 == len(all_models): raise Exception(f"Aucun modèle! pour st1={st1}, st2={st2}, et1={et1}, et2={et2}, seuil_pos={seuil_pos}, models_dir={models_dir}, seuil_pos_atr={seuil_pos_atr}")
         if test_date_t1 is None:  # C'est toujours la même date pour une meme famille d'expérience
             test_date_t1 = pd.to_datetime(sorted(list(set([am[0].train_test_dates['test_dates'][0] for am in all_models])))[-1])
 
