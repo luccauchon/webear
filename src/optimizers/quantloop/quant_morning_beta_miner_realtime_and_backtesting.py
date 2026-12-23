@@ -423,7 +423,7 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
         key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, seuil_pos_atr=seuil_pos_atr)
         all_models = _read_models__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, models_dir=models_dir, seuil_pos_atr=seuil_pos_atr)
         t3 = time.time()
-
+        if 0 == len(all_models): raise Exception(f"Aucun model! pour st1={st1}, st2={st2}, et1={et1}, et2={et2}, seuil_pos={seuil_pos}, models_dir={models_dir}, seuil_pos_atr={seuil_pos_atr}")
         if test_date_t1 is None:  # C'est toujours la même date pour une meme famille d'expérience
             test_date_t1 = pd.to_datetime(sorted(list(set([am[0].train_test_dates['test_dates'][0] for am in all_models])))[-1])
 
@@ -442,13 +442,6 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
         result_pcs, result_ccs, best_model_ccs, best_model_pcs = pred_results['result_pcs'], pred_results['result_ccs'], pred_results['best_model_ccs'], pred_results['best_model_pcs']
         t5 = time.time()
 
-        #print(f"PUT CREDIT SPREAD  : {result_pcs['result']['predicted_class'].values[0]}  {result_pcs['result']['median_probability'].values[0]:.0%}")
-        #print(f"CALL CREDIT SPREAD : {result_ccs['result']['predicted_class'].values[0]}  {result_ccs['result']['median_probability'].values[0]:.0%}")
-
-        #print(f"Open du {date_derniere_journee} : {open_derniere_journee}")
-        #print(f"ccs: {open_derniere_journee} --> {best_model_ccs.get_adjusted_strike_price(open_derniere_journee)}")
-        #print(f"pcs: {open_derniere_journee} --> {best_model_pcs.get_adjusted_strike_price(open_derniere_journee)}")
-        #print(f"Toujours la même valeur parce que même seuil_pos")
         #######################################################################
         # Niveau de référence du strike : selon target_definition du modèle
         #   - open_as_level               : Daily Open (comportement historique)
@@ -785,10 +778,12 @@ def entry(args):
                 assert False
             if style_execution == "option_credit_spread_style":
                 list_st1, list_st2, list_et1, list_et2, list_seuil_pos, list_seuil_pos_atr = _extraire_quant_parameters_from_filename(experiences_directory, "option_credit_spread_style")
+                print(f"Overriding args from analysed models ({experiences_directory})...")
                 args.st1, args.st2, args.et1, args.et2, args.seuil_pos, args.seuil_pos_atr = list_st1, list_st2, list_et1, list_et2, list_seuil_pos, list_seuil_pos_atr
                 args.models_dir = experiences_directory
             if style_execution == "trader_style":
                 list_st1, list_st2, list_et1, list_et2, et1et2st1st2__2__seuils = _extraire_quant_parameters_from_filename(experiences_directory, "trader_style", go_long, go_short)
+                print(f"Overriding args from analysed models ({experiences_directory})...")
                 args.st1, args.st2, args.et1, args.et2 = list_st1, list_st2, list_et1, list_et2
                 args.seuil_up, args.seuil_down, args.seuil_up_atr, args.seuil_down_atr = [], [], [], []
                 assert isinstance(args.st1, list) and isinstance(args.st2, list) and isinstance(args.et1, list) and isinstance(args.et2, list)

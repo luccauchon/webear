@@ -22,6 +22,8 @@ from sklearn.calibration import CalibratedClassifierCV
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.svm import SVC
+from sklearn.naive_bayes import GaussianNB
+from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.metrics import f1_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import TimeSeriesSplit, cross_val_score, KFold, StratifiedKFold
@@ -43,6 +45,51 @@ warnings.filterwarnings("ignore", category=UserWarning, module="sklearn.utils.pa
 warnings.filterwarnings("ignore", message="The least populated class in y has only")
 from sklearn.exceptions import FitFailedWarning
 warnings.filterwarnings("ignore", category=FitFailedWarning)
+
+
+class SingleClassSafeClassifier(BaseEstimator, ClassifierMixin):
+    """
+    Enveloppe un estimateur de classification binaire pour tolérer un jeu d'entraînement
+    mono-classe (une des deux classes absente), sans planter.
+
+    - Au fit, si len(unique(y)) < 2 : prédicteur constant (P(classe observée) = 1),
+      classes_ = [0, 1] et predict_proba à 2 colonnes. Sinon délègue à l'estimateur réel
+      (comportement strictement inchangé sur des données 2 classes).
+    - Expose toujours classes_ et predict_proba 2 colonnes -> cohérent pour l'agrégat
+      médiane/std et l'indexation par classe positive.
+    - Hérite BaseEstimator/ClassifierMixin -> get_params/set_params -> clonable par
+      cross_val_score / Pipeline, et picklable (classe top-level).
+    """
+    def __init__(self, estimator):
+        self.estimator = estimator
+
+    def fit(self, X, y, **fit_params):
+        uniq = np.unique(np.asarray(y))
+        self.classes_ = np.array([0, 1])
+        if len(uniq) < 2:
+            self._is_constant = True
+            self._constant_class = int(uniq[0]) if len(uniq) else 0
+        else:
+            self._is_constant = False
+            self.estimator.fit(X, y, **fit_params)
+            self.classes_ = np.asarray(self.estimator.classes_)
+        return self
+
+    @staticmethod
+    def _n_samples(X):
+        return X.shape[0] if hasattr(X, "shape") else len(X)
+
+    def predict_proba(self, X):
+        if getattr(self, "_is_constant", False):
+            n = self._n_samples(X)
+            p1 = 1.0 if self._constant_class == 1 else 0.0
+            return np.column_stack([np.full(n, 1.0 - p1), np.full(n, p1)])
+        return self.estimator.predict_proba(X)
+
+    def predict(self, X):
+        if getattr(self, "_is_constant", False):
+            return np.full(self._n_samples(X), self._constant_class)
+        return self.estimator.predict(X)
 
 
 class TopNEnsembleModel:
@@ -869,14 +916,15 @@ def entry(args):
         récupérer les probabilités et calculer médiane / std.
         """
         return {
-            'LogisticRegression': ('scaled', LogisticRegression(random_state=42, max_iter=1000)),
-            'RandomForest': ('raw', RandomForestClassifier(n_estimators=50, max_depth=5, random_state=42, n_jobs=1)),
-            # 'SVM': ('scaled',CalibratedClassifierCV(estimator=SVC(kernel='rbf', C=1.0, random_state=42, class_weight="balanced"),ensemble=False)),
-            'GradientBoosting': ('raw', GradientBoostingClassifier(n_estimators=50, learning_rate=0.05, max_depth=3, random_state=42)),
-            'ExtraTrees': ("raw",ExtraTreesClassifier(n_estimators=100,max_depth=8,random_state=42,n_jobs=1,)),
-            #'HistGradientBoosting': ("raw", HistGradientBoostingClassifier(max_iter=100,learning_rate=0.05,max_depth=3,random_state=42, early_stopping=True,),),
-            #'KNN': ("scaled",KNeighborsClassifier(n_neighbors=7,weights="distance",n_jobs=1,),),
-            #'MLP': ("scaled",MLPClassifier(hidden_layer_sizes=(32,),activation="relu",solver="adam",alpha=1e-3,max_iter=9999,random_state=42,early_stopping=False,),),
+            'LogisticRegression': ('scaled', SingleClassSafeClassifier(LogisticRegression(random_state=42, max_iter=1000, C=0.1, class_weight='balanced'))),
+            'RandomForest': ('raw', SingleClassSafeClassifier(RandomForestClassifier(n_estimators=150, max_depth=5, random_state=42, n_jobs=1, min_samples_leaf=8))),
+            # 'SVM': ('scaled', SingleClassSafeClassifier(CalibratedClassifierCV(estimator=SVC(kernel='rbf', C=1.0, random_state=42, class_weight="balanced"), ensemble=False))),
+            'GradientBoosting': ('raw', SingleClassSafeClassifier(GradientBoostingClassifier(n_estimators=200, learning_rate=0.05, max_depth=3, subsample=0.8, min_samples_leaf=8, random_state=42))),
+            # 'ExtraTrees': ("raw", SingleClassSafeClassifier(ExtraTreesClassifier(n_estimators=100, max_depth=8, random_state=42, n_jobs=1))),
+            'GaussianNB': ("raw", SingleClassSafeClassifier(GaussianNB())),
+            'HistGradientBoosting': ("raw", SingleClassSafeClassifier(HistGradientBoostingClassifier(max_iter=250, learning_rate=0.05, max_depth=3, random_state=42, l2_regularization=1.0, early_stopping=True))),
+            #'KNN': ("scaled", SingleClassSafeClassifier(KNeighborsClassifier(n_neighbors=7, weights="distance", n_jobs=1))),
+            #'MLP': ("scaled", SingleClassSafeClassifier(MLPClassifier(hidden_layer_sizes=(32,), activation="relu", solver="adam", alpha=1e-3, max_iter=9999, random_state=42, early_stopping=False))),
         }
 
     def _get_models_for_ensemble():
