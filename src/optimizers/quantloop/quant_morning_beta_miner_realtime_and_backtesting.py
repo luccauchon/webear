@@ -63,7 +63,7 @@ def _parse_arguments():
     return parser.parse_args()
 
 
-def _realtime(ticker, st1, st2, et1, et2, seuil_pos, models_dir, verbose):
+def _realtime(ticker, st1, st2, et1, et2, seuil_pos, models_dir, verbose, seuil_pos_atr=None):
     df_1minute = factory_load_data(_dataset_id="intraday-1min", _ticker=ticker, _args={"realtime": True})
     if isinstance(df_1minute.columns, pd.MultiIndex): df_1minute.columns = df_1minute.columns.get_level_values(0)
     df_1minute = df_1minute.sort_index()
@@ -73,14 +73,13 @@ def _realtime(ticker, st1, st2, et1, et2, seuil_pos, models_dir, verbose):
             computed_win_rate = json.load(fichier)
     else:
         computed_win_rate = None
-    all_models = _read_models__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, models_dir=models_dir)
-    pred_results = _compute_prediction__credit_spread_style(df_=df_1minute, all_models_=all_models, args_=Namespace(et1=et1, et2=et2, st1=st1, st2=st2, seuil_pos=seuil_pos, models_dir=models_dir, verbose=verbose))
+    all_models = _read_models__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, models_dir=models_dir, seuil_pos_atr=seuil_pos_atr)
+    pred_results = _compute_prediction__credit_spread_style(df_=df_1minute, all_models_=all_models, args_=Namespace(et1=et1, et2=et2, st1=st1, st2=st2, seuil_pos=seuil_pos, seuil_pos_atr=seuil_pos_atr, models_dir=models_dir, verbose=verbose))
     result_pcs, result_ccs, best_model_ccs, best_model_pcs = pred_results['result_pcs'], pred_results['result_ccs'], pred_results['best_model_ccs'], pred_results['best_model_pcs']
     groupes_par_jour = list(df_1minute.groupby(df_1minute.index.date))
     date_derniere_journee, df_dernier_jour = groupes_par_jour[-1]
     open_derniere_journee = df_dernier_jour["Open"].iloc[0]
-    strike_price = int(best_model_pcs.get_adjusted_strike_price(open_derniere_journee))
-    key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos)
+    key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, seuil_pos_atr=seuil_pos_atr)
     win_rate = [0.] if computed_win_rate is None else [v for k, v in computed_win_rate.items() if key_dict == k]
     assert len(win_rate) == 1, f"La donnees {key_dict} devrait exister dans le fichier {os.path.join(models_dir, 'win_rate.json')}"
     win_rate = win_rate[0]
@@ -113,8 +112,22 @@ def _realtime(ticker, st1, st2, et1, et2, seuil_pos, models_dir, verbose):
         if verbose: print(f"[REALTIME] {target_definition} du {date_derniere_journee} ({st1_morning}->{st2_morning}) : {prix_reference}")
     else:
         prix_reference = open_derniere_journee
-    assert best_model_ccs.get_adjusted_strike_price(prix_reference) == best_model_pcs.get_adjusted_strike_price(prix_reference)
-    strike_price = int(best_model_pcs.get_adjusted_strike_price(prix_reference))
+    # Mode ATR : le strike nécessite l'ATR-14 matinal (bougies 1-min [st1,st2], figé st2) du jour courant.
+    atr14 = None
+    if getattr(best_model_pcs.args, "seuil_pos_atr", None) is not None:
+        st1_morning, st2_morning = best_model_pcs.get_st1_st2()
+        assert best_model_ccs.get_st1_st2() == (st1_morning, st2_morning)
+        heure_fin_fenetre = datetime.strptime(str(st2_morning), "%H:%M").time()
+        if df_dernier_jour.index[-1].time() < heure_fin_fenetre:
+            if verbose: print(f"[REALTIME] Fenêtre matinale {st1_morning}->{st2_morning} incomplète pour l'ATR (dernière barre: {df_dernier_jour.index[-1]}). Aucun signal.")
+            return {"action": "PASS", "strike_price": None, "win_rate": win_rate}
+        atr14 = _compute_morning_atr14(df_dernier_jour, st1_morning, st2_morning)
+        if atr14 is None:
+            if verbose: print(f"[REALTIME] ATR-14 matinal non calculable pour {date_derniere_journee} (<14 bougies). Aucun signal.")
+            return {"action": "PASS", "strike_price": None, "win_rate": win_rate}
+        if verbose: print(f"[REALTIME] ATR-14 matinal ({st1_morning}->{st2_morning}) du {date_derniere_journee} : {atr14:.4f}")
+    assert best_model_ccs.get_adjusted_strike_price(prix_reference, atr14=atr14) == best_model_pcs.get_adjusted_strike_price(prix_reference, atr14=atr14)
+    strike_price = int(best_model_pcs.get_adjusted_strike_price(prix_reference, atr14=atr14))
     win_dict = _compute_win_situation_from_computed_predictions__credit_spread_style(result_pcs=result_pcs, result_ccs=result_ccs, future_price_max=None, future_price_min=None, strike_price=strike_price)
     dict_returned = {"action": win_dict["action"], "strike_price": strike_price, "win_rate": win_rate}
     if verbose: print(f"{dict_returned=}")
@@ -159,9 +172,10 @@ def _compute_prediction__credit_spread_style(df_, all_models_, args_):
                 best_std_cv = a_model_.get_mean_std_cv_f1_score()[1]
         return best_model
 
-    models_for_ccs = get_models_from_parameters(all_models_, **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, "seuil_pos": args_.seuil_pos, "et_gt_open": 0})
+    _seuil_filter = {"seuil_pos_atr": args_.seuil_pos_atr} if getattr(args_, "seuil_pos_atr", None) is not None else {"seuil_pos": args_.seuil_pos}
+    models_for_ccs = get_models_from_parameters(all_models_, **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, **_seuil_filter, "et_gt_open": 0})
     if 0 == len(models_for_ccs): raise Exception(f"Aucun modèle pour le CALL CREDIT SPREAD (et-gt-open=0) dans {getattr(args_, 'models_dir', None)}. Revoir les paramètres utilisés.")
-    models_for_pcs = get_models_from_parameters(all_models_, **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, "seuil_pos": args_.seuil_pos, "et_gt_open": 1})
+    models_for_pcs = get_models_from_parameters(all_models_, **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, **_seuil_filter, "et_gt_open": 1})
     if 0 == len(models_for_pcs): raise Exception(f"Aucun modèle pour le PUT CREDIT SPREAD (et-gt-open=1) dans {getattr(args_, 'models_dir', None)}. Revoir les paramètres utilisés.")
     best_model_ccs, file_model_ccs = get_best_model(models=models_for_ccs)
     best_model_pcs, file_model_pcs = get_best_model(models=models_for_pcs)
@@ -230,13 +244,16 @@ def _compute_prediction__trader_style(df_, all_models_, args_):
             'result_stop_loss': result_stop_loss,     'best_model_stop_loss': best_model_stop_loss,     'file_model_stop_loss': file_model_stop_loss, }
 
 
-def _read_models__credit_spread_style(st1, st2, et1, et2, seuil_pos, models_dir):
+def _read_models__credit_spread_style(st1, st2, et1, et2, seuil_pos, models_dir, seuil_pos_atr=None):
     restrict_model = None
     all_models = []
     file_paths = [Path(root) / file for root, _, files in os.walk(models_dir) for file in files if file.endswith(".joblib")]
-    key_to_look_for = f"_ensemble_model__{seuil_pos}__{st1}-{st2}__{et1}00-{et2}00".replace(':', '')
+    # Mode ATR : le token du nom de fichier est {mult}atr1min (cf. experience_str_desc du miner), pas un float.
+    seuil_token = f"{seuil_pos_atr}atr1min" if seuil_pos_atr is not None else seuil_pos
+    key_to_look_for = f"_ensemble_model__{seuil_token}__{st1}-{st2}__{et1}00-{et2}00".replace(':', '')
     if isinstance(seuil_pos, (list, tuple)):
-        key_to_look_for = f"_ensemble_model__{seuil_pos[0]}__{st1[0]}-{st2[0]}__{et1[0]}00-{et2[0]}00".replace(':', '')
+        _token0 = f"{seuil_pos_atr[0]}atr1min" if seuil_pos_atr is not None else seuil_pos[0]
+        key_to_look_for = f"_ensemble_model__{_token0}__{st1[0]}-{st2[0]}__{et1[0]}00-{et2[0]}00".replace(':', '')
     for ensemble_filename in file_paths:
         ensemble_filename = str(ensemble_filename)
         if key_to_look_for in ensemble_filename:
@@ -273,10 +290,12 @@ def _read_models__trader_style(st1, st2, et1, et2, seuil_up, seuil_down, models_
     return all_models
 
 
-def _get_key_from_parameters__credit_spread_style(st1, st2, et1, et2, seuil_pos):
+def _get_key_from_parameters__credit_spread_style(st1, st2, et1, et2, seuil_pos, seuil_pos_atr=None):
     if isinstance(st1, (list, tuple)):
-        return f"{st1[0]} :: {st2[0]} | {et1[0]} :: {et2[0]} | {seuil_pos[0]}"
-    return f"{st1} :: {st2} | {et1} :: {et2} | {seuil_pos}"
+        _seuil = f"{seuil_pos_atr[0]}atr1min" if seuil_pos_atr is not None else seuil_pos[0]
+        return f"{st1[0]} :: {st2[0]} | {et1[0]} :: {et2[0]} | {_seuil}"
+    _seuil = f"{seuil_pos_atr}atr1min" if seuil_pos_atr is not None else seuil_pos
+    return f"{st1} :: {st2} | {et1} :: {et2} | {_seuil}"
 
 
 def _get_key_from_parameters__trader_style(st1, st2, et1, et2, seuil_up, seuil_down):
@@ -369,7 +388,7 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
             _use_case = item
         except:
             break  # Queue is empty or no more items within timeout
-        st1, st2, et1, et2, seuil_pos, df_1minute, models_dir, lookback_jours, verbose = _use_case
+        st1, st2, et1, et2, seuil_pos, seuil_pos_atr, df_1minute, models_dir, lookback_jours, verbose = _use_case
         t2 = time.time()
 
         groupes_par_jour = list(df_1minute.groupby(df_1minute.index.date))
@@ -384,8 +403,8 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
         if test_date_t1 is not None:
             if df_filtre.index[-1].tz_localize(None) < test_date_t1: continue  # On utilise seulement les données de test
 
-        key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos)
-        all_models = _read_models__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, models_dir=models_dir)
+        key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, seuil_pos_atr=seuil_pos_atr)
+        all_models = _read_models__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, models_dir=models_dir, seuil_pos_atr=seuil_pos_atr)
         t3 = time.time()
 
         if test_date_t1 is None:  # C'est toujours la même date pour une meme famille d'expérience
@@ -402,7 +421,7 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
         if verbose: print(f"[{os.getpid()}]  \t >>> {df_filtre.index[0]} --> {df_filtre.index[-1]}")
         if lookback_jours > total_jours: continue
         t4 = time.time()
-        pred_results = _compute_prediction__credit_spread_style(df_=df_filtre, all_models_=all_models, args_=Namespace(et1=et1, et2=et2, st1=st1, st2=st2, seuil_pos=seuil_pos, models_dir=models_dir))
+        pred_results = _compute_prediction__credit_spread_style(df_=df_filtre, all_models_=all_models, args_=Namespace(et1=et1, et2=et2, st1=st1, st2=st2, seuil_pos=seuil_pos, seuil_pos_atr=seuil_pos_atr, models_dir=models_dir))
         result_pcs, result_ccs, best_model_ccs, best_model_pcs = pred_results['result_pcs'], pred_results['result_ccs'], pred_results['best_model_ccs'], pred_results['best_model_pcs']
         t5 = time.time()
 
@@ -436,8 +455,15 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
             #print(f"Last Morning Close du {date_derniere_journee} ({st1_morning}->{st2_morning}) : {prix_reference}")
         else:
             prix_reference = open_derniere_journee
-        assert best_model_ccs.get_adjusted_strike_price(prix_reference) == best_model_pcs.get_adjusted_strike_price(prix_reference)
-        strike_price = best_model_pcs.get_adjusted_strike_price(prix_reference)
+        # Mode ATR : strike = niveau + mult * ATR-14 matinal (bougies 1-min [st1,st2], figé st2) du jour testé.
+        atr14 = None
+        if getattr(best_model_pcs.args, "seuil_pos_atr", None) is not None:
+            st1_morning, st2_morning = best_model_pcs.get_st1_st2()
+            assert best_model_ccs.get_st1_st2() == (st1_morning, st2_morning)
+            atr14 = _compute_morning_atr14(df_dernier_jour, st1_morning, st2_morning)
+            if atr14 is None: continue  # ATR matinal non calculable pour cette journée (<14 bougies)
+        assert best_model_ccs.get_adjusted_strike_price(prix_reference, atr14=atr14) == best_model_pcs.get_adjusted_strike_price(prix_reference, atr14=atr14)
+        strike_price = best_model_pcs.get_adjusted_strike_price(prix_reference, atr14=atr14)
         # 3. Valeurs entre 15h.. et 16h00 de la dernière journée
         et1, et2         = best_model_ccs.get_et1_et2()
         df_fin_journee   = df_dernier_jour.between_time(et1, et2)
@@ -649,7 +675,7 @@ def entry(args):
 
     if getattr(args, "realtime", False):
         if style_execution == "option_credit_spread_style":
-            return _realtime(ticker=args.ticker, st1=args.st1, st2=args.st2, et1=args.et1, et2=args.et2, seuil_pos=args.seuil_pos, models_dir=args.models_dir, verbose=getattr(args, "verbose", False))
+            return _realtime(ticker=args.ticker, st1=args.st1, st2=args.st2, et1=args.et1, et2=args.et2, seuil_pos=args.seuil_pos, models_dir=args.models_dir, verbose=getattr(args, "verbose", False), seuil_pos_atr=getattr(args, "seuil_pos_atr", None))
         if style_execution == "trader_style":
             return None
 
@@ -667,12 +693,14 @@ def entry(args):
         if os.path.exists(experiences_directory) and os.path.isdir(experiences_directory):
             def _extraire_quant_parameters_from_filename(_output_directory, _execution_style, _go_long=None, _go_short=None):
                 if _execution_style == "option_credit_spread_style":
-                    list_et1, list_et2, list_st1, list_st2, list_seuil_pos = [], [], [], [], []
+                    list_et1, list_et2, list_st1, list_st2, list_seuil_pos, list_seuil_pos_atr = [], [], [], [], [], []
                     for a_file in [r for r in os.listdir(_output_directory) if r.endswith(".joblib")]:
-                        seuil_pos = a_file.split("_ensemble_model__")[1].split("__")[0]
-                        st1st2 = a_file.split("_ensemble_model__")[1].split("__")[1]
-                        et1et2 = a_file.split("_ensemble_model__")[1].split("__")[2].split("_")[0]
-                        tf1 = a_file.split("_ensemble_model__")[1].split("__")[-1].split("_")[1][:-7]
+                        _tokens = a_file.split("_ensemble_model__")[1].split("__")
+                        seuil_token = _tokens[0]
+                        _idx = 1
+                        if _tokens[_idx] == "noround": _idx += 1  # marqueur --round-strike false
+                        st1st2 = _tokens[_idx]
+                        et1et2 = _tokens[_idx + 1].split("_")[0]
 
                         st1 = st1st2.split("-")[0]
                         st1 = f"{st1[:2]}:{st1[2:]}"
@@ -687,8 +715,13 @@ def entry(args):
                         list_et2.append(et2)
                         list_st1.append(st1)
                         list_st2.append(st2)
-                        list_seuil_pos.append(float(seuil_pos))
-                    return list_st1, list_st2, list_et1, list_et2, list_seuil_pos
+                        if seuil_token.endswith("atr1min"):
+                            list_seuil_pos.append(1.0)  # placeholder, inutilisé en mode ATR
+                            list_seuil_pos_atr.append(float(seuil_token[:-len("atr1min")]))
+                        else:
+                            list_seuil_pos.append(float(seuil_token))
+                            list_seuil_pos_atr.append(None)
+                    return list_st1, list_st2, list_et1, list_et2, list_seuil_pos, list_seuil_pos_atr
                 if _execution_style == "trader_style":
                     list_et1, list_et2, list_st1, list_st2, list_seuil_pos = [], [], [], [], []
                     et1et2st1st2__2__seuils = {}
@@ -724,8 +757,8 @@ def entry(args):
                     return list_st1, list_st2, list_et1, list_et2, et1et2st1st2__2__seuils
                 assert False
             if style_execution == "option_credit_spread_style":
-                list_st1, list_st2, list_et1, list_et2, list_seuil_pos = _extraire_quant_parameters_from_filename(experiences_directory, "option_credit_spread_style")
-                args.st1, args.st2, args.et1, args.et2, args.seuil_pos = list_st1, list_st2, list_et1, list_et2, list_seuil_pos
+                list_st1, list_st2, list_et1, list_et2, list_seuil_pos, list_seuil_pos_atr = _extraire_quant_parameters_from_filename(experiences_directory, "option_credit_spread_style")
+                args.st1, args.st2, args.et1, args.et2, args.seuil_pos, args.seuil_pos_atr = list_st1, list_st2, list_et1, list_et2, list_seuil_pos, list_seuil_pos_atr
                 args.models_dir = experiences_directory
             if style_execution == "trader_style":
                 list_st1, list_st2, list_et1, list_et2, et1et2st1st2__2__seuils = _extraire_quant_parameters_from_filename(experiences_directory, "trader_style", go_long, go_short)
@@ -744,13 +777,22 @@ def entry(args):
     ###########################################################################
     total_jours_backtesting = 365
     if style_execution == "option_credit_spread_style":
-        assert len(args.st1) == len(args.st2) == len(args.et1) == len(args.et2) == len(args.seuil_pos)
+        _n = len(args.st1)
+        assert len(args.st2) == len(args.et1) == len(args.et2) == _n
+        # Aligne seuil_pos / seuil_pos_atr sur les fenêtres. Mode ATR (explicite ou extract) : seuil_pos_atr[i] != None.
+        _spa = getattr(args, "seuil_pos_atr", None)
+        if _spa is None:
+            assert len(args.seuil_pos) == _n
+            _spa = [None] * _n
+        else:
+            assert len(_spa) == _n
+            if len(args.seuil_pos) != _n: args.seuil_pos = [1.0] * _n  # --seuil-pos resté au défaut en mode ATR explicite
         use_cases, tmp_lst = [], []
-        for st1, st2, et1, et2, seuil_pos in tqdm(zip(args.st1, args.st2, args.et1, args.et2, args.seuil_pos)):
-            key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos)
+        for st1, st2, et1, et2, seuil_pos, seuil_pos_atr in tqdm(zip(args.st1, args.st2, args.et1, args.et2, args.seuil_pos, _spa)):
+            key_dict = _get_key_from_parameters__credit_spread_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_pos=seuil_pos, seuil_pos_atr=seuil_pos_atr)
             if key_dict in tmp_lst: continue  # Pass it. Already computed (because generated cases for et-gt-open==0 and ==1)
             for lookback_jours in range(0, total_jours_backtesting - 3):
-                use_cases.append((st1, st2, et1, et2, seuil_pos, df_1minute, args.models_dir, lookback_jours, getattr(args, "verbose", False)))
+                use_cases.append((st1, st2, et1, et2, seuil_pos, seuil_pos_atr, df_1minute, args.models_dir, lookback_jours, getattr(args, "verbose", False)))
             tmp_lst.append(key_dict)
         if getattr(args, "verbose", False): print(f"Got {len(use_cases)} use cases to process with {nb_worker} workers... (a lot will be discarded because we handle only those "
                                                   f"that has a date that is in the range of test; now we use a window of {total_jours_backtesting} days. To be increased in 2027.)")
