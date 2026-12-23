@@ -643,10 +643,17 @@ def build_df(df, args, generate_for_realtime=False):
         'Morning_Close': daily_morning_close,
         'Morning_VWAP': df_morning__last_vwap_value,
         'gap_pct': ((daily_morning_open - prev_daily_morning_close) / prev_daily_morning_close) * 100,
+        # Rendements CUMULÉS 1..4 jours se terminant AUJOURD'HUI (close matin connu à st2).
+        # Nom 'prev_day_return' conservé tel quel pour compatibilité avec les modèles sauvegardés.
         'prev_day_return_t1': ((daily_morning_close - prev_daily_morning_close) / prev_daily_morning_close) * 100,
         'prev_day_return_t2': ((daily_morning_close - prev_daily_morning_close.shift(1)) / prev_daily_morning_close.shift(1)) * 100,
         'prev_day_return_t3': ((daily_morning_close - prev_daily_morning_close.shift(2)) / prev_daily_morning_close.shift(2)) * 100,
         'prev_day_return_t4': ((daily_morning_close - prev_daily_morning_close.shift(3)) / prev_daily_morning_close.shift(3)) * 100,
+        # Rendements JOUR PAR JOUR des jours précédents : lag1 = veille, lag2 = avant-hier, lag3 = j-3, lag4 = j-4
+        'day_return_lag1': ((prev_daily_morning_close - prev_daily_morning_close.shift(1)) / prev_daily_morning_close.shift(1)) * 100,
+        'day_return_lag2': ((prev_daily_morning_close.shift(1) - prev_daily_morning_close.shift(2)) / prev_daily_morning_close.shift(2)) * 100,
+        'day_return_lag3': ((prev_daily_morning_close.shift(2) - prev_daily_morning_close.shift(3)) / prev_daily_morning_close.shift(3)) * 100,
+        'day_return_lag4': ((prev_daily_morning_close.shift(3) - prev_daily_morning_close.shift(4)) / prev_daily_morning_close.shift(4)) * 100,
     })
 
     feature_cols = [
@@ -667,8 +674,12 @@ def build_df(df, args, generate_for_realtime=False):
         'gap_pct',
         'prev_day_return_t1',
         'prev_day_return_t2',
-        # 'prev_day_return_t3',
-        # 'prev_day_return_t4',
+        'prev_day_return_t3',
+        #'prev_day_return_t4',
+        'day_return_lag1',
+        'day_return_lag2',
+        'day_return_lag3',
+        #'day_return_lag4',
         # 'Morning_Open',
         # 'Morning_Close',
         # 'Morning_VWAP',
