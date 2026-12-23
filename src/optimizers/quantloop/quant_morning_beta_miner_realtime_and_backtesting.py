@@ -59,6 +59,8 @@ def _parse_arguments():
     parser.add_argument('--seuil-pos-atr', type=float, nargs="+", default=None, help="Liste des multiplicateurs ATR signés (mode --seuil-pos-atr du miner). Si fourni, a préséance sur --seuil-pos. Modèles nommés {mult}atr1min.")
     parser.add_argument('--seuil-up', type=float, nargs="+", default=[0.0005], help="")
     parser.add_argument('--seuil-down', type=float, nargs="+", default=[-0.00015], help="")
+    parser.add_argument('--seuil-up-atr', type=float, nargs="+", default=None, help="Mode ATR trader_style : multiplicateur ATR signé du TAKE PROFIT (>0). Si fourni, a préséance sur --seuil-up. Modèles nommés {mult}atr1min.")
+    parser.add_argument('--seuil-down-atr', type=float, nargs="+", default=None, help="Mode ATR trader_style : multiplicateur ATR signé du STOP LOSS (<0). Si fourni, a préséance sur --seuil-down. Modèles nommés {mult}atr1min.")
     parser.add_argument('--nb-worker', type=int, default=6, help="Nombre de workers pour l'évaluation parallèle.")
     return parser.parse_args()
 
@@ -192,10 +194,16 @@ def _compute_prediction__trader_style(df_, all_models_, args_):
         for a_model, a_filename in all_models:
             keep_model = True
             for k, v in kwargs.items():
-                if isinstance(v, (list, tuple)):
-                    if not hasattr(a_model.args, k) or str(getattr(a_model.args, k)) != str(v[0]): keep_model = False
-                else:
-                    if not hasattr(a_model.args, k) or str(getattr(a_model.args, k)) != str(v): keep_model = False
+                target = v[0] if isinstance(v, (list, tuple)) else v
+                if not hasattr(a_model.args, k): keep_model = False
+                actual = getattr(a_model.args, k)
+                if isinstance(target, float) or isinstance(actual, float):
+                    try:
+                        if not math.isclose(float(actual), float(target), rel_tol=1e-9, abs_tol=1e-9): keep_model = False
+                    except (ValueError, TypeError):
+                        keep_model = False
+                elif str(actual) != str(target):
+                    keep_model = False
             if keep_model: results.append((a_model, a_filename))
         return results
 
@@ -225,8 +233,10 @@ def _compute_prediction__trader_style(df_, all_models_, args_):
         return best_model
 
     if args_.go_long:
-        models_for_take_profit = get_models_from_parameters(all_models_["seuil_up"],   **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, "seuil_pos": args_.seuil_up,   "et_gt_open": 1})  # "MaxHigh"
-        models_for_stop_loss   = get_models_from_parameters(all_models_["seuil_down"], **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, "seuil_pos": args_.seuil_down, "et_gt_open": 0})  # "MinLow"
+        _up_filter = {"seuil_pos_atr": args_.seuil_up_atr} if getattr(args_, "seuil_up_atr", None) is not None else {"seuil_pos": args_.seuil_up}
+        _down_filter = {"seuil_pos_atr": args_.seuil_down_atr} if getattr(args_, "seuil_down_atr", None) is not None else {"seuil_pos": args_.seuil_down}
+        models_for_take_profit = get_models_from_parameters(all_models_["seuil_up"],   **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, **_up_filter,   "et_gt_open": 1})  # "MaxHigh"
+        models_for_stop_loss   = get_models_from_parameters(all_models_["seuil_down"], **{"st1": args_.st1, "st2": args_.st2, "et1": args_.et1, "et2": args_.et2, **_down_filter, "et_gt_open": 0})  # "MinLow"
     elif args_.go_short:
         assert False
     else:
@@ -268,14 +278,17 @@ def _read_models__credit_spread_style(st1, st2, et1, et2, seuil_pos, models_dir,
     return all_models
 
 
-def _read_models__trader_style(st1, st2, et1, et2, seuil_up, seuil_down, models_dir):
+def _read_models__trader_style(st1, st2, et1, et2, seuil_up, seuil_down, models_dir, seuil_up_atr=None, seuil_down_atr=None):
     restrict_model = None
     all_models = {"seuil_up": [], "seuil_down": []}
     file_paths = [Path(root) / file for root, _, files in os.walk(models_dir) for file in files if file.endswith(".joblib")]
-    for _seuil, _key in zip([seuil_up, seuil_down], ["seuil_up", "seuil_down"]):
-        key_to_look_for = f"_ensemble_model__{_seuil}__{st1}-{st2}__{et1}00-{et2}00".replace(':', '')
+    for _seuil, _key, _atr in zip([seuil_up, seuil_down], ["seuil_up", "seuil_down"], [seuil_up_atr, seuil_down_atr]):
+        # Mode ATR : token du nom de fichier = {mult}atr1min (cf. experience_str_desc du miner trader_style).
+        _token = f"{_atr}atr1min" if _atr is not None else _seuil
+        key_to_look_for = f"_ensemble_model__{_token}__{st1}-{st2}__{et1}00-{et2}00".replace(':', '')
         if isinstance(_seuil, (list, tuple)):
-            key_to_look_for = f"_ensemble_model__{_seuil[0]}__{st1[0]}-{st2[0]}__{et1[0]}00-{et2[0]}00".replace(':', '')
+            _token0 = f"{_atr[0]}atr1min" if _atr is not None else _seuil[0]
+            key_to_look_for = f"_ensemble_model__{_token0}__{st1[0]}-{st2[0]}__{et1[0]}00-{et2[0]}00".replace(':', '')
         for ensemble_filename in file_paths:
             ensemble_filename = str(ensemble_filename)
             if key_to_look_for in ensemble_filename:
@@ -298,10 +311,14 @@ def _get_key_from_parameters__credit_spread_style(st1, st2, et1, et2, seuil_pos,
     return f"{st1} :: {st2} | {et1} :: {et2} | {_seuil}"
 
 
-def _get_key_from_parameters__trader_style(st1, st2, et1, et2, seuil_up, seuil_down):
+def _get_key_from_parameters__trader_style(st1, st2, et1, et2, seuil_up, seuil_down, seuil_up_atr=None, seuil_down_atr=None):
     if isinstance(st1, (list, tuple)):
-        return f"{st1[0]} :: {st2[0]} | {et1[0]} :: {et2[0]} | {seuil_up[0]} :: {seuil_down[0]}"
-    return f"{st1} :: {st2} | {et1} :: {et2} | {seuil_up} :: {seuil_down}"
+        _up = f"{seuil_up_atr[0]}atr1min" if seuil_up_atr is not None else seuil_up[0]
+        _down = f"{seuil_down_atr[0]}atr1min" if seuil_down_atr is not None else seuil_down[0]
+        return f"{st1[0]} :: {st2[0]} | {et1[0]} :: {et2[0]} | {_up} :: {_down}"
+    _up = f"{seuil_up_atr}atr1min" if seuil_up_atr is not None else seuil_up
+    _down = f"{seuil_down_atr}atr1min" if seuil_down_atr is not None else seuil_down
+    return f"{st1} :: {st2} | {et1} :: {et2} | {_up} :: {_down}"
 
 
 def _arrondir_sup_025(valeur):
@@ -507,7 +524,7 @@ def _worker_processor__trader_style(use_cases__shared, master_cmd__shared, out__
             _use_case = item
         except:
             break  # Queue is empty or no more items within timeout
-        st1, st2, et1, et2, seuil_up, seuil_down, go_long, go_short, df_1minute, models_dir, lookback_jours, verbose = _use_case
+        st1, st2, et1, et2, seuil_up, seuil_down, seuil_up_atr, seuil_down_atr, go_long, go_short, df_1minute, models_dir, lookback_jours, verbose = _use_case
         t2 = time.time()
 
         groupes_par_jour = list(df_1minute.groupby(df_1minute.index.date))
@@ -522,8 +539,8 @@ def _worker_processor__trader_style(use_cases__shared, master_cmd__shared, out__
         if test_date_t1 is not None:
             if df_filtre.index[-1].tz_localize(None) < test_date_t1: continue  # On utilise seulement les données de test
 
-        key_dict = _get_key_from_parameters__trader_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_up=seuil_up, seuil_down=seuil_down)
-        all_models = _read_models__trader_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_up=seuil_up, seuil_down=seuil_down, models_dir=models_dir)
+        key_dict = _get_key_from_parameters__trader_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_up=seuil_up, seuil_down=seuil_down, seuil_up_atr=seuil_up_atr, seuil_down_atr=seuil_down_atr)
+        all_models = _read_models__trader_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_up=seuil_up, seuil_down=seuil_down, models_dir=models_dir, seuil_up_atr=seuil_up_atr, seuil_down_atr=seuil_down_atr)
         t3 = time.time()
 
         if test_date_t1 is None:  # C'est toujours la même date pour une meme famille d'expérience (seuil_up/seuil_down)
@@ -539,6 +556,7 @@ def _worker_processor__trader_style(use_cases__shared, master_cmd__shared, out__
         if lookback_jours > total_jours: continue
         t4 = time.time()
         pred_results = _compute_prediction__trader_style(df_=df_filtre, all_models_=all_models, args_=Namespace(et1=et1, et2=et2, st1=st1, st2=st2, seuil_up=seuil_up, seuil_down=seuil_down,
+                                                                                                                seuil_up_atr=seuil_up_atr, seuil_down_atr=seuil_down_atr,
                                                                                                                 go_long=go_long, go_short=go_short, models_dir=models_dir))
         result_tp, result_sl, best_model_tp, best_model_sl = pred_results['result_take_profit'], pred_results['result_stop_loss'], pred_results['best_model_take_profit'], pred_results['best_model_stop_loss']
         t5 = time.time()
@@ -552,9 +570,18 @@ def _worker_processor__trader_style(use_cases__shared, master_cmd__shared, out__
         df_periode_future = df_dernier_jour.between_time(et1, et2)
 
         assert go_long
-        entry_price       = _arrondir_sup_025(df_periode_analyse['Close'].iloc[-1])
-        take_profit_price = _arrondir_inf_025(entry_price * (1+best_model_tp.args.seuil_pos))
-        stop_loss_price   = _arrondir_sup_025(entry_price * (1+best_model_sl.args.seuil_pos))
+        entry_price = _arrondir_sup_025(df_periode_analyse['Close'].iloc[-1])
+        if getattr(best_model_tp.args, "seuil_pos_atr", None) is not None:
+            # Mode ATR : TP/SL = entry +/- mult * ATR-14 matinal (bougies 1-min [st1,st2], figé st2).
+            sl_mult = getattr(best_model_sl.args, "seuil_pos_atr", None)
+            assert sl_mult is not None, "Le modèle STOP LOSS doit aussi être en mode ATR (même famille d'expérience)."
+            atr14 = _compute_morning_atr14(df_dernier_jour, st1, st2)
+            if atr14 is None: continue  # ATR matinal non calculable pour cette journée (<14 bougies)
+            take_profit_price = _arrondir_inf_025(entry_price + best_model_tp.args.seuil_pos_atr * atr14)
+            stop_loss_price   = _arrondir_sup_025(entry_price + sl_mult * atr14)
+        else:
+            take_profit_price = _arrondir_inf_025(entry_price * (1+best_model_tp.args.seuil_pos))
+            stop_loss_price   = _arrondir_sup_025(entry_price * (1+best_model_sl.args.seuil_pos))
         assert stop_loss_price < entry_price < take_profit_price
 
         win_dict = _compute_win_situation_from_computed_predictions__trader_style(result_tp=result_tp, result_sl=result_sl, entry_price=entry_price,
@@ -726,11 +753,14 @@ def entry(args):
                     list_et1, list_et2, list_st1, list_st2, list_seuil_pos = [], [], [], [], []
                     et1et2st1st2__2__seuils = {}
                     for a_file in [r for r in os.listdir(_output_directory) if r.endswith(".joblib")]:
-                        seuil_pos = float(a_file.split("_ensemble_model__")[1].split("__")[0])
-                        assert seuil_pos != 0
+                        seuil_token = a_file.split("_ensemble_model__")[1].split("__")[0]
+                        if seuil_token.endswith("atr1min"):
+                            seuil_val = float(seuil_token[:-len("atr1min")]); _up_key, _down_key = "up_atr", "down_atr"
+                        else:
+                            seuil_val = float(seuil_token); _up_key, _down_key = "up", "down"
+                        assert seuil_val != 0
                         st1st2 = a_file.split("_ensemble_model__")[1].split("__")[1]
                         et1et2 = a_file.split("_ensemble_model__")[1].split("__")[2].split("_")[0]
-                        tf1 = a_file.split("_ensemble_model__")[1].split("__")[-1].split("_")[1][:-7]
 
                         st1 = st1st2.split("-")[0]
                         st1 = f"{st1[:2]}:{st1[2:]}"
@@ -748,12 +778,9 @@ def entry(args):
 
                         _key = f"{st1}::{st2}__{et1}::{et2}"
                         if _key not in et1et2st1st2__2__seuils: et1et2st1st2__2__seuils[_key] = {}
-                        if seuil_pos > 0:
-                            if "up" in et1et2st1st2__2__seuils[_key]: assert et1et2st1st2__2__seuils[_key]["up"] == seuil_pos
-                            et1et2st1st2__2__seuils[_key].update({"up": seuil_pos})
-                        else:
-                            if "down" in et1et2st1st2__2__seuils[_key]: assert et1et2st1st2__2__seuils[_key]["down"] == seuil_pos
-                            et1et2st1st2__2__seuils[_key].update({"down": seuil_pos})
+                        _k = _up_key if seuil_val > 0 else _down_key
+                        if _k in et1et2st1st2__2__seuils[_key]: assert et1et2st1st2__2__seuils[_key][_k] == seuil_val
+                        et1et2st1st2__2__seuils[_key].update({_k: seuil_val})
                     return list_st1, list_st2, list_et1, list_et2, et1et2st1st2__2__seuils
                 assert False
             if style_execution == "option_credit_spread_style":
@@ -763,13 +790,18 @@ def entry(args):
             if style_execution == "trader_style":
                 list_st1, list_st2, list_et1, list_et2, et1et2st1st2__2__seuils = _extraire_quant_parameters_from_filename(experiences_directory, "trader_style", go_long, go_short)
                 args.st1, args.st2, args.et1, args.et2 = list_st1, list_st2, list_et1, list_et2
-                args.seuil_up, args.seuil_down = [], []
+                args.seuil_up, args.seuil_down, args.seuil_up_atr, args.seuil_down_atr = [], [], [], []
                 assert isinstance(args.st1, list) and isinstance(args.st2, list) and isinstance(args.et1, list) and isinstance(args.et2, list)
                 for _st1, _st2, _et1, _et2 in zip(args.st1, args.st2, args.et1, args.et2):
                     _key = f"{_st1}::{_st2}__{_et1}::{_et2}"
-                    assert 2 == len(et1et2st1st2__2__seuils[_key])
-                    args.seuil_up.append(et1et2st1st2__2__seuils[_key]["up"])
-                    args.seuil_down.append(et1et2st1st2__2__seuils[_key]["down"])
+                    _d = et1et2st1st2__2__seuils[_key]
+                    assert 2 == len(_d)
+                    if "up_atr" in _d:  # fenêtre en mode ATR
+                        args.seuil_up.append(0.0005); args.seuil_down.append(-0.00015)  # placeholders inutilisés
+                        args.seuil_up_atr.append(_d["up_atr"]); args.seuil_down_atr.append(_d["down_atr"])
+                    else:
+                        args.seuil_up.append(_d["up"]); args.seuil_down.append(_d["down"])
+                        args.seuil_up_atr.append(None); args.seuil_down_atr.append(None)
                 args.models_dir = experiences_directory
 
     ###########################################################################
@@ -835,13 +867,24 @@ def entry(args):
             json.dump(key_dict__2__stats, f, indent=4)
 
     if style_execution == "trader_style":
-        assert len(args.st1) == len(args.st2) == len(args.et1) == len(args.et2) == len(args.seuil_up) == len(args.seuil_down)
+        _n = len(args.st1)
+        assert len(args.st2) == len(args.et1) == len(args.et2) == _n
+        # Aligne seuil_up/down et seuil_up/down_atr sur les fenêtres. Mode ATR (explicite ou extract) : seuil_up_atr[i] != None.
+        _sua = getattr(args, "seuil_up_atr", None)
+        _sda = getattr(args, "seuil_down_atr", None)
+        if _sua is None and _sda is None:
+            assert len(args.seuil_up) == len(args.seuil_down) == _n
+            _sua, _sda = [None] * _n, [None] * _n
+        else:
+            assert _sua is not None and _sda is not None and len(_sua) == len(_sda) == _n
+            if len(args.seuil_up) != _n: args.seuil_up = [0.0005] * _n
+            if len(args.seuil_down) != _n: args.seuil_down = [-0.00015] * _n
         use_cases, tmp_lst = [], []
-        for st1, st2, et1, et2, seuil_up, seuil_down in tqdm(zip(args.st1, args.st2, args.et1, args.et2, args.seuil_up, args.seuil_down)):
-            key_dict = _get_key_from_parameters__trader_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_up=seuil_up, seuil_down=seuil_down)
+        for st1, st2, et1, et2, seuil_up, seuil_down, seuil_up_atr, seuil_down_atr in tqdm(zip(args.st1, args.st2, args.et1, args.et2, args.seuil_up, args.seuil_down, _sua, _sda)):
+            key_dict = _get_key_from_parameters__trader_style(st1=st1, st2=st2, et1=et1, et2=et2, seuil_up=seuil_up, seuil_down=seuil_down, seuil_up_atr=seuil_up_atr, seuil_down_atr=seuil_down_atr)
             if key_dict in tmp_lst: continue  # Pass it. Already computed
             for lookback_jours in range(0, total_jours_backtesting - 3):
-                use_cases.append((st1, st2, et1, et2, seuil_up, seuil_down, go_long, go_short, df_1minute, args.models_dir, lookback_jours, args.verbose))
+                use_cases.append((st1, st2, et1, et2, seuil_up, seuil_down, seuil_up_atr, seuil_down_atr, go_long, go_short, df_1minute, args.models_dir, lookback_jours, args.verbose))
             tmp_lst.append(key_dict)
         if getattr(args, "verbose", False): print(f"Got {len(use_cases)} use cases to process with {nb_worker} workers... (a lot will be discarded because we handle only those "
                                                   f"that has a date that is in the range of test; now we use a window of {total_jours_backtesting} days. To be increased in 2027.)")

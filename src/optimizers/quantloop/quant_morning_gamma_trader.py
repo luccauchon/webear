@@ -60,7 +60,7 @@ def entry(args):
     dataset_id = "intraday-1min"
     ticker = "^GSPC"
     style_execution = "trader_style"
-    nb_worker = 12
+    nb_worker = 8
 
     experience = "abcde" #
     phase_1__target_definition = "last_morning_close_as_level"  # Ne pas changer
@@ -125,6 +125,7 @@ def entry(args):
                                                        output_dir=output_dir))
 
         _st2_dt += timedelta(minutes=phase_1__increment_for_st2)
+    print(f"[Phase 1] Done.")
 
     ###########################################################################
     # Phase 2
@@ -148,6 +149,7 @@ def entry(args):
     output_file_path = os.path.join(phase_2__output_dir, f"test_win_rate_{test_win_rate:09.6f}___test_density_{test_density:09.6f}.txt")
     with open(output_file_path, "w", encoding="utf-8") as f:
         json.dump({"test_win_rate": test_win_rate, "test_density": test_density}, f, indent=4, ensure_ascii=False)
+    print(f"[Phase 2] Done. Results in {phase_2__output_dir}")
     return {"test_win_rate": test_win_rate, "test_density": test_density}
 
 

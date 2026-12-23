@@ -773,7 +773,7 @@ def build_df(df, args, generate_for_realtime=False):
     daily_df = daily_df.dropna(subset=feature_cols + ['target'])
 
     experience_str_desc = ""
-    seuil_str = f"{seuil_pos}" if seuil_pos_atr is None else f"{seuil_pos_atr}atr1min"
+    seuil_str = f"{seuil_pos}" if seuil_pos_atr is None else f"{seuil_pos_atr:.1f}atr1min"
     if style_execution == "option_credit_spread_style":
         round_str = "" if round_strike else "noround__"
         experience_str_desc = (f"{seuil_str}__{round_str}{heure_debut_str}-{heure_fin_str}__{time_15ish}-{time_16ish}_High_{strict_sup}_Open__"
