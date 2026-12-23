@@ -711,7 +711,7 @@ def build_df(df, args, generate_for_realtime=False):
         ], axis=1).max(axis=1)
         atr14_prev = true_range.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().shift(1)
         # Les jours sans ATR valide sont exclus du dataset, pas étiquetés 0
-        daily_df = daily_df.loc[atr14_prev.reindex(daily_df.index).notna()]
+        daily_df = daily_df.loc[atr14_prev.reindex(daily_df.index).notna()].copy()
 
     if "open_as_level" == target_definition:
         str_target_def = "Daily Open"
