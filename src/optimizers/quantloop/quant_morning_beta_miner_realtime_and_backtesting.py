@@ -56,6 +56,7 @@ def _parse_arguments():
     parser.add_argument('--et2', type=str, nargs="+", default=["16:00"], help="Liste des heures de fin de la fenêtre cible (HH:MM).")
     # Définition des cibles (liste de seuils)
     parser.add_argument('--seuil-pos', type=float, nargs="+", default=[0.999], help="Liste des seuils multiplicateurs du Daily Open (ou autre) pour la cible.")
+    parser.add_argument('--seuil-pos-atr', type=float, nargs="+", default=None, help="Liste des multiplicateurs ATR signés (mode --seuil-pos-atr du miner). Si fourni, a préséance sur --seuil-pos. Modèles nommés {mult}atr1min.")
     parser.add_argument('--seuil-up', type=float, nargs="+", default=[0.0005], help="")
     parser.add_argument('--seuil-down', type=float, nargs="+", default=[-0.00015], help="")
     parser.add_argument('--nb-worker', type=int, default=6, help="Nombre de workers pour l'évaluation parallèle.")
@@ -327,6 +328,27 @@ def _compute_last_morning_close(df_jour, st1, st2):
     closes = df_morning["Close"].dropna()
     if closes.empty: return None
     return float(closes.iloc[-1])
+
+
+def _compute_morning_atr14(df_jour, st1, st2):
+    """
+    ATR-14 (Wilder) des bougies 1-minute de la fenêtre matinale [st1, st2] pour UNE journée,
+    figé à st2. Reproduit exactement _atr14_last() de build_df() dans quant_morning_alpha_miner.py :
+        TR = max(High-Low, |High-prevClose|, |Low-prevClose|)   (prevClose = bougie 1-min précédente)
+        ATR = ewm(alpha=1/14, min_periods=14, adjust=False).mean()  -> dernière valeur (st2)
+    Retourne None si la fenêtre est vide / contient moins de 14 bougies / ATR non fini.
+    """
+    df_morning = df_jour.between_time(st1, st2)
+    if len(df_morning) < 14: return None
+    prev_c = df_morning["Close"].shift(1)
+    tr = pd.concat([
+        df_morning["High"] - df_morning["Low"],
+        (df_morning["High"] - prev_c).abs(),
+        (df_morning["Low"] - prev_c).abs(),
+    ], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    val = atr.iloc[-1]
+    return float(val) if np.isfinite(val) else None
 
 
 def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared, out__shared):
