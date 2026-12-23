@@ -92,14 +92,26 @@ class TopNEnsembleModel:
     def get_n_models(self):
         return self.n_models_
 
-    def get_adjusted_strike_price(self, a_price):
+    def get_adjusted_strike_price(self, a_price, atr14_prev=None):
         assert getattr(self.args, "style_execution", "option_credit_spread_style") == "option_credit_spread_style"
         # reprise de la méthode build_df
+        seuil_pos_atr = getattr(self.args, "seuil_pos_atr", None)
+        round_strike = bool(getattr(self.args, "round_strike", True))
         round_method = lambda x: x
-        if self.args.seuil_pos > 1:
-            round_method = round_price_for_call_credit_spread
-        elif self.args.seuil_pos < 1:
-            round_method = round_price_for_put_credit_spread
+        if seuil_pos_atr is not None:
+            if atr14_prev is None:
+                raise ValueError("Modèle entraîné avec --seuil-pos-atr: atr14_prev (ATR-14 Wilder daily de la veille) est requis pour calculer le strike.")
+            if round_strike:
+                if seuil_pos_atr > 0:
+                    round_method = round_price_for_call_credit_spread
+                elif seuil_pos_atr < 0:
+                    round_method = round_price_for_put_credit_spread
+            return int(round_method(float(a_price) + float(seuil_pos_atr) * float(atr14_prev)))
+        if round_strike:
+            if self.args.seuil_pos > 1:
+                round_method = round_price_for_call_credit_spread
+            elif self.args.seuil_pos < 1:
+                round_method = round_price_for_put_credit_spread
         return int(round_method(float(self.args.seuil_pos) * a_price))
 
     def get_et1_et2(self):
@@ -439,7 +451,9 @@ def parse_arguments():
     parser.add_argument('--et2', type=str, default="16:00", help="Heure de fin de la fenêtre cible (HH:MM).")
 
     # Définition de la cible (target)
-    parser.add_argument('--seuil-pos', type=float, default=1., help="Seuil multiplicateur du Daily Open pour la cible. Si >1, arrondi au 5 supérieur et si <1, arrondi au 5 inférieur")
+    parser.add_argument('--seuil-pos', type=float, default=1., help="Seuil multiplicateur du Daily Open pour la cible. Si >1, arrondi au 5 supérieur et si <1, arrondi au 5 inférieur (voir --round-strike)")
+    parser.add_argument('--seuil-pos-atr', type=float, default=None, help="Si != None, a préséance sur --seuil-pos. Seuil = Niveau (--target-definition) + mult signé * ATR-14 (Wilder, barres daily, valeur de la veille). + au-dessus du niveau, - en dessous.")
+    parser.add_argument('--round-strike', type=str2bool, default=True, help="Arrondir le seuil au multiple de 5 (call: supérieur, put: inférieur) pour <option_credit_spread_style>.")
     parser.add_argument('--et-gt-open', type=int, default=1,
                         help="1 si la cible est: MinLow  > (Open * seuil)  pour <option_credit_spread_style>"
                              "0 si la cible est: MaxHigh < (Open * seuil)  pour <option_credit_spread_style>")
@@ -675,54 +689,85 @@ def build_df(df, args, generate_for_realtime=False):
     # ---------------------------------------------------------
     strict_sup = int(args.et_gt_open)
     assert strict_sup in [0, 1]
+    seuil_pos_atr = getattr(args, "seuil_pos_atr", None)
+    round_strike = bool(getattr(args, "round_strike", True))
     round_method = lambda x: x
-    if seuil_pos > 1:    round_method = round_price_for_call_credit_spread
-    elif seuil_pos < 1 : round_method = round_price_for_put_credit_spread
+    if round_strike:
+        if seuil_pos_atr is not None:
+            if seuil_pos_atr > 0:   round_method = round_price_for_call_credit_spread
+            elif seuil_pos_atr < 0: round_method = round_price_for_put_credit_spread
+        elif seuil_pos > 1:    round_method = round_price_for_call_credit_spread
+        elif seuil_pos < 1:    round_method = round_price_for_put_credit_spread
+
+    atr14_prev = None
+    if seuil_pos_atr is not None:
+        # ATR-14 Wilder sur barres daily, figé à la veille (shift 1, aucun lookahead)
+        daily_bars = df.groupby(df.index.date).agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'})
+        prev_close = daily_bars['Close'].shift(1)
+        true_range = pd.concat([
+            daily_bars['High'] - daily_bars['Low'],
+            (daily_bars['High'] - prev_close).abs(),
+            (daily_bars['Low'] - prev_close).abs(),
+        ], axis=1).max(axis=1)
+        atr14_prev = true_range.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().shift(1)
+        # Les jours sans ATR valide sont exclus du dataset, pas étiquetés 0
+        daily_df = daily_df.loc[atr14_prev.reindex(daily_df.index).notna()]
+
+    if "open_as_level" == target_definition:
+        str_target_def = "Daily Open"
+        niveau = daily_open.reindex(daily_df.index)
+    elif "last_morning_close_as_level" == target_definition:
+        str_target_def = "Daily Morning Close"
+        niveau = df_morning__last_close_value.reindex(daily_df.index)
+    elif "last_morning_vwap_as_level" == target_definition:
+        str_target_def = "Daily Morning VWAP Close"
+        niveau = df_morning__last_vwap_value.reindex(daily_df.index)
+    else: assert False
+
     if style_execution == "option_credit_spread_style":
-        assert 0.9 < seuil_pos < 1.1
-        if "open_as_level" == target_definition:
-            str_target_def     = "Daily Open"
-            seuil_calcule      = (daily_open.reindex(daily_df.index) * seuil_pos).apply(round_method)
-        elif "last_morning_close_as_level" == target_definition:
-            str_target_def     = "Daily Morning Close"
-            seuil_calcule      = (df_morning__last_close_value.reindex(daily_df.index) * seuil_pos).apply(round_method)
-        elif "last_morning_vwap_as_level" == target_definition:
-            str_target_def     = "Daily Morning VWAP Close"
-            seuil_calcule      = (df_morning__last_vwap_value.reindex(daily_df.index) * seuil_pos).apply(round_method)
-        else: assert False
-        assert str_target_def is not None
+        if seuil_pos_atr is not None:
+            seuil_calcule = (niveau + seuil_pos_atr * atr14_prev.reindex(daily_df.index)).apply(round_method)
+            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(prev)"
+        else:
+            assert 0.9 < seuil_pos < 1.1
+            seuil_calcule = (niveau * seuil_pos).apply(round_method)
+            str_seuil = f"{str_target_def} * {seuil_pos}"
         if 1 == strict_sup:
             daily_df['target'] = (min_low_15ish_16ish.reindex(daily_df.index) > seuil_calcule).astype(int)
-            if getattr(args, "verbose", True): print(f"Y is: There is a MIN-LOW value between {time_15ish} and {time_16ish} that is '>' than {str_target_def} * {seuil_pos}")
+            if getattr(args, "verbose", True): print(f"Y is: There is a MIN-LOW value between {time_15ish} and {time_16ish} that is '>' than {str_seuil}")
         else:
             daily_df['target'] = (max_high_15ish_16ish.reindex(daily_df.index) < seuil_calcule).astype(int)
-            if getattr(args, "verbose", True): print(f"Y is: There is a MAX-HIGH value between {time_15ish} and {time_16ish} that is '<' than {str_target_def} * {seuil_pos}")
+            if getattr(args, "verbose", True): print(f"Y is: There is a MAX-HIGH value between {time_15ish} and {time_16ish} that is '<' than {str_seuil}")
     if style_execution == "trader_style":
-        assert -.1 < seuil_pos < .1
-        if "last_morning_vwap_as_level" == target_definition:
-            str_target_def = "Daily Morning VWAP Close"
-            seuil_calcule  = df_morning__last_vwap_value.reindex(daily_df.index) + (df_morning__last_vwap_value.reindex(daily_df.index) * seuil_pos)
-        elif "last_morning_close_as_level" == target_definition:
-            str_target_def = "Daily Morning Close"
-            seuil_calcule  = df_morning__last_close_value.reindex(daily_df.index) + (df_morning__last_close_value.reindex(daily_df.index) * seuil_pos)
-        else: assert False
-        if 1 == strict_sup:
-            assert seuil_pos > 0.
-            daily_df['target'] = (max_high_15ish_16ish.reindex(daily_df.index) > seuil_calcule).astype(int)
-            if getattr(args, "verbose", True): print(f"Y is: There is a value between {time_15ish} and {time_16ish} that is '>' than {str_target_def} + {seuil_pos}*{str_target_def}")
+        assert target_definition in ("last_morning_close_as_level", "last_morning_vwap_as_level")
+        if seuil_pos_atr is not None:
+            seuil_calcule = niveau + seuil_pos_atr * atr14_prev.reindex(daily_df.index)
+            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(prev)"
+            seuil_sign = seuil_pos_atr
         else:
-            assert seuil_pos < 0.
+            assert -.1 < seuil_pos < .1
+            seuil_calcule = niveau + (niveau * seuil_pos)
+            str_seuil = f"{str_target_def} + {seuil_pos}*{str_target_def}"
+            seuil_sign = seuil_pos
+        if 1 == strict_sup:
+            assert seuil_sign > 0.
+            daily_df['target'] = (max_high_15ish_16ish.reindex(daily_df.index) > seuil_calcule).astype(int)
+            if getattr(args, "verbose", True): print(f"Y is: There is a value between {time_15ish} and {time_16ish} that is '>' than {str_seuil}")
+        else:
+            assert seuil_sign < 0.
             daily_df['target'] = (min_low_15ish_16ish.reindex(daily_df.index) < seuil_calcule).astype(int)
-            if getattr(args, "verbose", True): print(f"Y is: There is a value between {time_15ish} and {time_16ish} that is '<' than {str_target_def} + {seuil_pos}*{str_target_def}")
+            if getattr(args, "verbose", True): print(f"Y is: There is a value between {time_15ish} and {time_16ish} that is '<' than {str_seuil}")
     daily_df = daily_df.dropna(subset=feature_cols + ['target'])
 
     experience_str_desc = ""
+    seuil_str = f"{seuil_pos}" if seuil_pos_atr is None else f"{seuil_pos_atr}atr"
     if style_execution == "option_credit_spread_style":
-        experience_str_desc = (f"{seuil_pos}__{heure_debut_str}-{heure_fin_str}__{time_15ish}-{time_16ish}_High_{strict_sup}_Open__"
+        round_str = "" if round_strike else "noround__"
+        experience_str_desc = (f"{seuil_str}__{round_str}{heure_debut_str}-{heure_fin_str}__{time_15ish}-{time_16ish}_High_{strict_sup}_Open__"
             f"{ema_9}{ema_21}{rsi_14}{macd_5}__").replace('datetime.time', '').replace('(', '').replace(')', '').replace(',', '').replace(' ', '_').replace(':', '')
     if style_execution == "trader_style":
         _str_2 = f"MaxHigh" if 1 == strict_sup else "MinLow"
-        experience_str_desc = (f"{seuil_pos}__{heure_debut_str}-{heure_fin_str}__{time_15ish}-{time_16ish}__{_str_2}__"
+        experience_str_desc = (f"{seuil_str}__{heure_debut_str}-{heure_fin_str}__{time_15ish}-{time_16ish}__{_str_2}__"
             f"{ema_9}{ema_21}{rsi_14}{macd_5}__").replace('datetime.time', '').replace('(', '').replace(')', '').replace(',', '').replace(' ', '_').replace(':', '')
 
     # ---------------------------------------------------------
