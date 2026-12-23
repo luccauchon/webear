@@ -60,35 +60,19 @@ def entry(args):
     dataset_id = "intraday-1min"
     ticker = "^GSPC"
     style_execution = "trader_style"
-    nb_worker = 4
-
-    experience = "abcd" # phase_2__twr00.943056_td00.058792
-    phase_1__target_definition = "last_morning_close_as_level"  # Ne pas changer
-    phase_1__limit_feature_dim = 15
-    phase_1__seuils = (0.00030, -0.00060)
-    phase_1__nb_worker = nb_worker
-    phase_1__st1 = "09:30"
-    phase_1__st2 = "10:00"
-    phase_1__increment_for_st2 = 5
-    phase_1__timedelta_for_et1, phase_1__timedelta_for_et2 = 1, 30
-    phase_1__max_for_et1 = "14:00"
-    phase_1__train_ratio = 0.8
-    phase_1__ema_9=9
-    phase_1__ema_21=21
-    phase_1__rsi_14=14
-    phase_1__macd_5=5
+    nb_worker = 12
 
     experience = "abcde" #
     phase_1__target_definition = "last_morning_close_as_level"  # Ne pas changer
-    phase_1__limit_feature_dim = 15
-    phase_1__seuils = (0.00060, -0.00060)
+    phase_1__limit_feature_dim = 20
+    phase_1__seuils_atr = (3, -1)
     phase_1__nb_worker = nb_worker
     phase_1__st1 = "09:30"
     phase_1__st2 = "10:00"
     phase_1__increment_for_st2 = 5
     phase_1__timedelta_for_et1, phase_1__timedelta_for_et2 = 1, 60
-    phase_1__max_for_et1 = "14:00"
-    phase_1__train_ratio = 0.8
+    phase_1__max_for_et1 = "10:15"
+    phase_1__train_ratio = 0.9
     phase_1__ema_9 = 9
     phase_1__ema_21 = 21
     phase_1__rsi_14 = 14
@@ -99,12 +83,12 @@ def entry(args):
     ###########################################################################
     _tmp_str = f"{phase_1__st1}{phase_1__st2}{phase_1__max_for_et1}_{phase_1__limit_feature_dim}{phase_1__increment_for_st2}{phase_1__timedelta_for_et1}{phase_1__timedelta_for_et2}"
     _tmp_str = f"{_tmp_str}{phase_1__ema_9}{phase_1__ema_21}{phase_1__rsi_14}{phase_1__macd_5}".replace(":","x")
-    phase_1__output_dir = get_stub_dir(os.path.join(experience, f"phase_1__{phase_1__seuils}__{_tmp_str}"))
+    phase_1__output_dir = get_stub_dir(os.path.join(experience, f"phase_1__{phase_1__seuils_atr}__{_tmp_str}"))
 
     # Conversion en objets datetime pour manipuler le temps facilement
     _fmt = "%H:%M"
     _st2_dt = datetime.strptime(phase_1__st2, _fmt)
-    for i in range(1, 99999):
+    for i in range(1, 99999):  # L'arrêt est spécifié par `phase_1__max_for_et1`
         # Calcul des variables de la phase
         phase_1__st2 = _st2_dt.strftime(_fmt)
         assert phase_1__max_for_et1 < "16:00"
@@ -116,25 +100,25 @@ def entry(args):
         phase_1__et2 = _et2_dt.strftime(_fmt)
 
         # Affichage du résultat
-        print(f"[Phase_1]  {phase_1__st1} | {phase_1__st2} | {phase_1__et1} | {phase_1__et2}")
-        assert phase_1__seuils[0] > 0
-        seuil_pos, et_gt_open = phase_1__seuils[0], 1
+        assert phase_1__seuils_atr[0] > 0
+        seuil_pos, et_gt_open = phase_1__seuils_atr[0], 1
         output_dir = os.path.join(phase_1__output_dir, f"{phase_1__st1}_{phase_1__st2}__{phase_1__et1}_{phase_1__et2}".replace(":","x"))
         if os.path.exists(output_dir) and os.listdir(output_dir):
             _st2_dt += timedelta(minutes=phase_1__increment_for_st2)
             continue  # Les données sont déjà présentes
+        print(f"[Phase_1]  {phase_1__st1} | {phase_1__st2} | {phase_1__et1} | {phase_1__et2} | {output_dir}")
         quant_morning_alpha_miner(args=SimpleNamespace(target_definition=phase_1__target_definition, ema9=phase_1__ema_9, ema21=phase_1__ema_21,rsi14=phase_1__rsi_14,macd5=phase_1__macd_5,
                                                        limit_feature_dim=phase_1__limit_feature_dim, n_split=phase_1__train_ratio,
-                                                       seuil_pos=seuil_pos,style_execution=style_execution,
+                                                       seuil_pos=1,seuil_pos_atr=seuil_pos,style_execution=style_execution,
                                                        et_gt_open=et_gt_open, dataset_id=dataset_id, ticker=ticker,
                                                        et1=phase_1__et1,et2=phase_1__et2,st1=phase_1__st1,st2=phase_1__st2,
                                                        nb_worker=phase_1__nb_worker,
                                                        output_dir=output_dir))
-        assert phase_1__seuils[1] < 0
-        seuil_pos, et_gt_open = phase_1__seuils[1], 0
+        assert phase_1__seuils_atr[1] < 0
+        seuil_pos, et_gt_open = phase_1__seuils_atr[1], 0
         quant_morning_alpha_miner(args=SimpleNamespace(target_definition=phase_1__target_definition, ema9=phase_1__ema_9, ema21=phase_1__ema_21,rsi14=phase_1__rsi_14,macd5=phase_1__macd_5,
                                                        limit_feature_dim=phase_1__limit_feature_dim, n_split=phase_1__train_ratio,
-                                                       seuil_pos=seuil_pos, style_execution=style_execution,
+                                                       seuil_pos=1,seuil_pos_atr=seuil_pos, style_execution=style_execution,
                                                        et_gt_open=et_gt_open, dataset_id=dataset_id, ticker=ticker,
                                                        et1=phase_1__et1, et2=phase_1__et2, st1=phase_1__st1, st2=phase_1__st2,
                                                        nb_worker=phase_1__nb_worker,
@@ -150,7 +134,7 @@ def entry(args):
     for a_dir in os.listdir(phase_1__output_dir):
         a_dir = os.path.join(phase_1__output_dir, a_dir)
         if not os.path.isdir(a_dir): continue
-        print(f"[Phase 2] Processing {a_dir}")
+        print(f"[Phase 2] Processing with data from phase 1 ({a_dir})")
         result = quant_morning_beta_miner(args=SimpleNamespace(style_execution=style_execution, ticker=ticker,
                                                                extract_experiences_configuration=a_dir,
                                                                nb_worker=phase_2__nb_worker, verbose=False))
