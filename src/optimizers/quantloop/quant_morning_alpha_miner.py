@@ -566,8 +566,9 @@ def build_df(df, args, generate_for_realtime=False):
     # Agrégation journalière
     df_morning['is_above_vwap'] = df_morning['Close'] > df_morning['vwap']
     pct_above_vwap_series = morning_groups['is_above_vwap'].mean()
-    last_slope_series = morning_groups['vwap_slope'].last()
-    last_deriv_series = morning_groups['vwap_deriv'].last()
+    # En % du VWAP de fin de matinée : invariant à l'échelle des prix sur long historique
+    last_slope_series = morning_groups['vwap_slope'].last() / df_morning__last_vwap_value * 100
+    last_deriv_series = morning_groups['vwap_deriv'].last() / df_morning__last_vwap_value * 100
 
     morning_high = morning_groups['High'].max()
     morning_low = morning_groups['Low'].min()
@@ -600,8 +601,9 @@ def build_df(df, args, generate_for_realtime=False):
     close_ema9_dist_pct = ((morning_close_hhmm - ema9_last) / ema9_last) * 100
     ema_cross_direction = np.sign(morning_groups['ema_diff'].last())
 
-    macd_hist_last = morning_groups['macd_hist'].last()
-    macd_hist_first = morning_groups['macd_hist'].first()
+    # En % du close de fin de matinée : invariant à l'échelle des prix sur long historique
+    macd_hist_last = morning_groups['macd_hist'].last() / morning_close_hhmm * 100
+    macd_hist_first = morning_groups['macd_hist'].first() / morning_close_hhmm * 100
     macd_hist_delta = macd_hist_last - macd_hist_first
 
     daily_morning_open = daily_morning_groups['Open'].first()
