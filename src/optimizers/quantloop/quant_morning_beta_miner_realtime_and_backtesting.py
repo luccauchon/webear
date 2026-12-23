@@ -428,7 +428,7 @@ def _worker_processor__credit_spread_style(use_cases__shared, master_cmd__shared
         if 0 == len(all_models): raise Exception(f"Aucun modèle! pour st1={st1}, st2={st2}, et1={et1}, et2={et2}, seuil_pos={seuil_pos}, models_dir={models_dir}, seuil_pos_atr={seuil_pos_atr}")
         if test_date_t1 is None:  # C'est toujours la même date pour une meme famille d'expérience
             test_date_t1 = pd.to_datetime(sorted(list(set([am[0].train_test_dates['test_dates'][0] for am in all_models])))[-1])
-
+        else: assert test_date_t1 == pd.to_datetime(sorted(list(set([am[0].train_test_dates['test_dates'][0] for am in all_models])))[-1])
         # 2. Valeur de l'Open de la dernière journée (première ligne du jour)
         open_derniere_journee = df_dernier_jour["Open"].iloc[0]
         #print(f"Open du {date_derniere_journee} : {open_derniere_journee}")
