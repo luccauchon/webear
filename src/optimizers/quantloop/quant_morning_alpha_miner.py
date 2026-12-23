@@ -462,7 +462,7 @@ def parse_arguments():
     parser.add_argument("--n-split", "--train-ratio", type=float, default=0.85, help="Train/Test split ratio (default: 0.85).")
 
     # Sélection des features
-    parser.add_argument('--limit-feature-dim', type=int, default=14, help="Nombre min de features à utiliser. Plus petit == plus de combinaisons à évaluer.")
+    parser.add_argument('--limit-feature-dim', type=int, default=15, help="Nombre min de features à utiliser. Plus petit == plus de combinaisons à évaluer.")
 
     parser.add_argument("--realtime", action="store_true", default=False, help="Run in real-time mode to check for live signals using a saved model.")
     parser.add_argument("--modelfile", type=str, default=None, help="Specific model filename to load in real-time mode. If not provided, loads the latest model.")
