@@ -817,6 +817,7 @@ def build_df(df, args, generate_for_realtime=False):
         print(f"[TEST]  [{len(X_test):5d}]  {X_test.index[0].strftime('%Y-%m-%d')} --> {X_test.index[-1].strftime('%Y-%m-%d')}\n")
     assert len(X>0) and len(X)==len(y)
     return {
+        "full_df": daily_df.copy(),
         "X": X,
         "y": y,
         "X_train": X_train,
@@ -824,6 +825,7 @@ def build_df(df, args, generate_for_realtime=False):
         "y_train": y_train,
         "y_test": y_test,
         "feature_cols": feature_cols,
+        "target_cols": ["target"],
         "experience_str_desc": experience_str_desc
     }
 
