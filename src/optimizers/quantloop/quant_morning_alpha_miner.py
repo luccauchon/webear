@@ -529,10 +529,10 @@ def build_df(df, args, generate_for_realtime=False):
     assert time_fin >=  datetime.strptime("09:45", "%H:%M").time()
     assert (df.index[1] - df.index[0]).seconds == 60, f"{df.index[1]} - {df.index[0]}"
 
-    ema_9 = int(args.ema9)
-    ema_21 = int(args.ema21)
-    rsi_14 = int(args.rsi14)
-    macd_5 = int(args.macd5)
+    ema_9 = int(getattr(args, "ema9", 9))
+    ema_21 = int(getattr(args, "ema21", 21))
+    rsi_14 = int(getattr(args, "rsi14", 14))
+    macd_5 = int(getattr(args, "macd5", 5))
     fenetre_analysee = (time_debut, time_fin)
     seuil_pos = float(args.seuil_pos)
 
