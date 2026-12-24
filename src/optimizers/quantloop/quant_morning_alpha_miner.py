@@ -527,7 +527,7 @@ def build_df(df, args, generate_for_realtime=False):
 
     assert time_debut < time_fin and time_debut >= datetime.strptime("09:30", "%H:%M").time()
     assert time_fin >=  datetime.strptime("09:45", "%H:%M").time()
-    assert (df.index[1] - df.index[0]).seconds == 60
+    assert (df.index[1] - df.index[0]).seconds == 60, f"{df.index[1]} - {df.index[0]}"
 
     ema_9 = int(args.ema9)
     ema_21 = int(args.ema21)
