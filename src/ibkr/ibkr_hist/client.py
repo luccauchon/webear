@@ -14,14 +14,18 @@ from .config import IBConfig, PaceConfig
 from .contracts import SymbolSpec
 from .pacing import Pacer
 from .storage import BAR_COLS, empty_bars
+from .contracts import SymbolSpec, exchange_candidates
 
 log = logging.getLogger(__name__)
+
+BENIGN_CODES = {2103, 2104, 2106, 2107, 2108, 2157, 2158, 10167, 10275}
 
 PACING_HINTS = ("pacing violation", "pacing", "max rate of messages")
 NODATA_HINTS = ("hmds query returned no data", "query returned no data",
                 "no data found", "no historical data")
 CONNECTIVITY_CODES = (1100, 1101, 1102, 2110)
-
+CONTRACT_HINTS = ("no security definition",)
+SUBSCRIPTION_HINTS = ("not subscribed", "no market data permissions")
 
 class ContractError(RuntimeError): ...
 class HistoricalError(RuntimeError): ...
@@ -51,7 +55,7 @@ class IBHistoricalClient:
         log.info("Connexion %s:%s (clientId=%s)", self.cfg.host, self.cfg.port,
                  self.cfg.client_id)
         self.ib.connect(self.cfg.host, self.cfg.port, clientId=self.cfg.client_id,
-                        timeout=20, readonly=self.cfg.readonly)
+                        timeout=20, readonly=self.cfg.readonly, account=self.cfg.account)
 
     def close(self) -> None:
         if self.ib.isConnected():
@@ -80,7 +84,9 @@ class IBHistoricalClient:
     # ---------- erreurs ----------
     def _on_error(self, reqId, errorCode, errorString, contract):
         self._errors.append(_Err(time.monotonic(), reqId, errorCode, str(errorString)))
-        if errorCode in CONNECTIVITY_CODES:
+        if errorCode in BENIGN_CODES:
+            log.debug("IBKR info [%s] %s", errorCode, errorString)
+        elif errorCode in CONNECTIVITY_CODES:
             log.warning("Connectivité IBKR [%s] %s", errorCode, errorString)
         else:
             log.debug("IBKR reqId=%s code=%s : %s", reqId, errorCode, errorString)
@@ -93,23 +99,30 @@ class IBHistoricalClient:
         return any(h in t.lower() for t in texts for h in hints)
 
     # ---------- contrat ----------
-    def qualify(self, spec: SymbolSpec) -> Contract:
-        c = spec.to_contract()
-        try:
-            qualified = self.ib.qualifyContracts(c)
-        except Exception as e:
-            qualified = []
-            log.warning("Qualification impossible pour %s : %s", spec.raw, e)
-        if qualified:
-            c = qualified[0]
-            log.info("%s -> conId=%s %s %s @ %s", spec.raw, c.conId, c.secType,
-                     c.localSymbol or c.symbol, c.exchange)
-            return c
+    def qualify(self, spec: SymbolSpec) -> tuple[SymbolSpec, Contract]:
+        last_err = ""
+        for ex in exchange_candidates(spec):
+            cand = spec.with_exchange(ex)
+            c = cand.to_contract()
+            try:
+                res = self.ib.qualifyContracts(c)
+            except Exception as e:
+                res, last_err = [], str(e)
+            valid = [x for x in (res or [])
+                     if x is not None and getattr(x, "conId", 0)]  # ib_async peut renvoyer [None]
+            if valid:
+                c = valid[0]
+                log.info("%s -> conId=%s %s %s @ %s", cand.raw, c.conId, c.secType,
+                         c.localSymbol or c.symbol, c.exchange)
+                return cand, c
+            log.debug("Qualification échouée : %s @ %s", cand.symbol, ex)
+            self.ib.sleep(0.4)
+
         if spec.kind == "contfuture":
-            log.warning("CONTFUT non qualifié : on tente la requête historique tel quel")
-            return c
+            log.warning("CONTFUT non qualifié (%s) -> requête historique directe", spec.to_contract())
+            return spec, spec.to_contract()
         raise ContractError(f"Contrat introuvable : {spec.raw} "
-                            "(ticker/exchange/abonnements de données à vérifier)")
+                            f"(exchanges testés : {exchange_candidates(spec)}) {last_err}")
 
     # ---------- requête ----------
     def fetch(self, contract: Contract, *, end: datetime | None, duration: str,
@@ -146,6 +159,13 @@ class IBHistoricalClient:
                             pause, attempt, self.pace_cfg.max_retries)
                 time.sleep(pause)
                 continue
+            if self._match(texts, CONTRACT_HINTS):
+                raise ContractError(f"Contrat refusé par IBKR : {contract} "
+                                    f"({' | '.join(texts)})")
+            if self._match(texts, SUBSCRIPTION_HINTS):
+                log.warning("Abonnement de données possiblement manquant "
+                            "(CME Globex pour MES, CBOE indices pour SPX/VIX) : %s",
+                            " | ".join(texts))
             if bars:
                 return self._to_frame(bars)
             if self._match(texts, NODATA_HINTS):

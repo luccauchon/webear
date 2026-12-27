@@ -13,6 +13,7 @@ class IBConfig:
     client_id: int = 21       # doit être unique par session API
     timeout: float = 60.0     # secondes par requête
     readonly: bool = True     # API en lecture seule : aucune chance d'envoyer un ordre
+    account: str = ""         # ex. "U22094866" (évite l'ambiguïté multi-comptes)
 
 
 @dataclass(frozen=True)

@@ -63,7 +63,7 @@ class Downloader:
     # ---------- coeur ----------
     def download(self, ticker: str) -> Report:
         spec = resolve(ticker, what_to_show=self.job.what_to_show)
-        contract = self.client.qualify(spec)
+        spec, contract = self.client.qualify(spec)
         bar = self.job.bar_size
         chunk = self.job.chunk or CHUNK_BY_BAR.get(bar)
         if chunk not in CHUNK_DAYS:

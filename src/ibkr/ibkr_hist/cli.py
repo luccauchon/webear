@@ -38,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=7496)
     p.add_argument("--client-id", type=int, default=21)
     p.add_argument("--timeout", type=float, default=60.0)
+    p.add_argument("--account", default="", help="ex. U22094866")
     # débit
     p.add_argument("--min-interval", type=float, default=0.6)
     p.add_argument("--max-requests", type=int, default=60)
@@ -64,7 +65,11 @@ def setup_logging(log_file: Path, verbose: bool) -> None:
     fh.setFormatter(fmt)
     root.addHandler(sh)
     root.addHandler(fh)
-    logging.getLogger("ib_async").setLevel(logging.WARNING)
+    class _Noise(logging.Filter):
+        def filter(self, record):
+            msg = record.getMessage()
+            return not any(f"Error {c}," in msg for c in (10275, 2104, 2106, 2158, 10167))
+    logging.getLogger("ib_async.wrapper").addFilter(_Noise())
 
 
 def main(argv=None) -> int:
@@ -109,7 +114,7 @@ def main(argv=None) -> int:
         return 0
 
     ib_cfg = IBConfig(host=args.host, port=args.port, client_id=args.client_id,
-                      timeout=args.timeout)
+                      timeout=args.timeout, account=args.account)
     pace_cfg = PaceConfig(min_interval=args.min_interval, max_requests=args.max_requests,
                           window=args.window)
     try:
