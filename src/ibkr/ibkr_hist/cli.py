@@ -11,7 +11,7 @@ import pandas as pd
 
 from .client import IBHistoricalClient
 from .config import CHUNK_BY_BAR, IBConfig, JobConfig, PaceConfig
-from .contracts import ALIASES
+from .contracts import ALIASES, resolve
 from .downloader import Downloader
 from .storage import ParquetStore, as_utc
 
@@ -19,9 +19,12 @@ from .storage import ParquetStore, as_utc
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ibkr_hist",
-        description="Télécharge l'historique IBKR (1 min par défaut) avec cache disque.",
-        epilog="Ex.: python -m ibkr_hist SPX VIX MES --years 2 --port 7496")
-    p.add_argument("tickers", nargs="*", help="SPX VIX MES ... ou index:SPX:CBOE, future:MES:20260320")
+        description="Télécharge l'historique IBKR (1 min par défaut) avec cache disque. "
+                    "Les futures (ES, MES...) sont téléchargés en chaîne de contrats datés "
+                    "(un dossier par échéance) ; contfut:ES garde le continu IBKR (récent seulement).",
+        epilog="Ex.: python -m ibkr_hist SPX VIX ES --years 2 --port 7496")
+    p.add_argument("tickers", nargs="*",
+                   help="SPX VIX ES ... ou index:SPX:CBOE, future:ES:20270319, contfut:ES")
     p.add_argument("--years", type=float, default=1.0)
     p.add_argument("--bar", default="1 min", help=f"taille de chandelle {list(CHUNK_BY_BAR)}")
     p.add_argument("--data-dir", type=Path, default=Path("data"))
@@ -33,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh-empty", action="store_true", help="retente les journées vides")
     p.add_argument("--max-empty-streak", type=int, default=20)
     p.add_argument("--skip-weekends", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--roll-days", type=int, default=8,
+                   help="futures : roll à expiry - N jours (défaut 8, jeudi avant expiry vendredi)")
     # connexion
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7496)
@@ -98,7 +103,7 @@ def main(argv=None) -> int:
                     use_rth=args.rth, end=end.to_pydatetime() if end is not None else None,
                     data_dir=args.data_dir, chunk=args.chunk, force=args.force,
                     refresh_empty=args.refresh_empty, max_empty_streak=args.max_empty_streak,
-                    skip_weekends=args.skip_weekends)
+                    skip_weekends=args.skip_weekends, roll_days=args.roll_days)
 
     if args.dry_run:
         e = end or as_utc(datetime.utcnow())
@@ -111,6 +116,10 @@ def main(argv=None) -> int:
         print(f"Requêtes max ≈ {n_cal * len(args.tickers)} ; "
               f"à {args.max_requests} req/{args.window:.0f}s "
               f"≈ {n_cal * len(args.tickers) / args.max_requests * args.window / 3600:.1f} h")
+        for t in args.tickers:
+            if resolve(t).kind == "contfuture":
+                print(f"{t} : chaîne de contrats datés (roll={args.roll_days} j), "
+                      f"1 dossier par échéance")
         return 0
 
     ib_cfg = IBConfig(host=args.host, port=args.port, client_id=args.client_id,

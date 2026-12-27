@@ -25,6 +25,7 @@ NODATA_HINTS = ("hmds query returned no data", "query returned no data",
                 "no data found", "no historical data")
 CONNECTIVITY_CODES = (1100, 1101, 1102, 2110)
 CONTRACT_HINTS = ("no security definition",)
+CONTINUOUS_HINTS = ("setting end date/time for continuous future",)   # erreur 10339
 SUBSCRIPTION_HINTS = ("not subscribed", "no market data permissions")
 
 class ContractError(RuntimeError): ...
@@ -162,6 +163,11 @@ class IBHistoricalClient:
             if self._match(texts, CONTRACT_HINTS):
                 raise ContractError(f"Contrat refusé par IBKR : {contract} "
                                     f"({' | '.join(texts)})")
+            if self._match(texts, CONTINUOUS_HINTS):
+                raise ContractError(
+                    "CONTFUT n'accepte pas endDateTime (erreur 10339) : historique récent "
+                    f"seulement. Utilisez l'alias {contract.symbol} (chaîne de contrats datés) "
+                    f"ou future:{contract.symbol}:<YYYYMMDD>.")
             if self._match(texts, SUBSCRIPTION_HINTS):
                 log.warning("Abonnement de données possiblement manquant "
                             "(CME Globex pour MES, CBOE indices pour SPX/VIX) : %s",

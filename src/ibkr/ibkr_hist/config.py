@@ -53,3 +53,4 @@ class JobConfig:
     refresh_empty: bool = False          # re-tente les journées marquées "vides"
     max_empty_streak: int = 20           # arrêt après N blocs vides consécutifs
     skip_weekends: bool | None = None    # None -> auto (oui pour index/actions)
+    roll_days: int = 8                   # roll futures : expiry - N jours (chaîne de contrats datés)
