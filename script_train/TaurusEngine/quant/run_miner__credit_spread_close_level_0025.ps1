@@ -31,7 +31,7 @@ Set-Location $scriptPath
 foreach ($etGtOpen in $listeEtGtOpen) {
     foreach ($st2 in $listeSt2) {
         foreach ($seuil in $listeSeuil) {
-            python $scriptPython1 --n-split 0.85 --target-definition last_morning_close_as_level --limit-feature-dim $featureDim --seuil-pos $seuil --et-gt-open $etGtOpen --st2 $st2 --et1 $et1 --output-dir $outputDir --nb-worker $workers
+            python $scriptPython1 --round-strike false --n-split 0.85 --target-definition last_morning_close_as_level --limit-feature-dim $featureDim --seuil-pos $seuil --et-gt-open $etGtOpen --st2 $st2 --et1 $et1 --output-dir $outputDir --nb-worker $workers
 
             # 2. Accumulation des valeurs pour le second script
             $argsEt1 += $et1
