@@ -10,6 +10,8 @@ recouvrent. Prix BRUTS, non ajustés aux rolls (sauts de prix aux rolls).
     df = assemble_symbol("ES", r"D:\\Finance\\data\\ibkr\\hist")
     df = assemble_symbol("SPX", r"D:\\Finance\\data\\ibkr\\hist", start="2026-12-01")
     df = assemble_symbol("SPX", r"D:\\Finance\\data\\ibkr\\hist", tz="America/New_York")
+    df = assemble_symbol("SPX", r"D:\\Finance\\data\\ibkr\\hist", tz="America/New_York",
+                         volume_from="SPY")   # volume SPY aligné sur les barres SPX
 
 CLI : python -m ibkr_hist.assemble ES --data-dir D:/Finance/data/ibkr/hist
 """
@@ -63,7 +65,8 @@ def list_symbol_keys(store: ParquetStore, symbol: str,
 
 def assemble_symbol(symbol: str, data_dir: str | Path = ".", bar_size: str = "1 min",
                     roll_days: int = DEFAULT_ROLL_DAYS,
-                    start=None, end=None, tz: str = "UTC") -> pd.DataFrame:
+                    start=None, end=None, tz: str = "UTC",
+                    volume_from: str | None = None) -> pd.DataFrame:
     """Un seul DataFrame pour le symbole, tous contrats confondus.
 
     Colonnes : Open, High, Low, Close, Volume, Bar_count, Average (index ts).
@@ -71,7 +74,10 @@ def assemble_symbol(symbol: str, data_dir: str | Path = ".", bar_size: str = "1 
     roll_days : règle de roll pour borner chaque contrat daté (défaut 8, comme
     au téléchargement). tz : fuseau de l'index en sortie (défaut "UTC" ;
     ex. "America/New_York" — heures d'été/hiver gérées).
-    Lève FileNotFoundError si aucun dossier ne correspond.
+    volume_from : symbole déjà téléchargé (ex. "SPY") dont le volume remplace
+    la colonne Volume, aligné par timestamp (NaN si barre absente à cet instant).
+    Utile pour SPX, dont le volume IBKR est nul (indice non négocié).
+    Lève FileNotFoundError si aucun dossier ne correspond (y compris volume_from).
     """
     store = ParquetStore(data_dir)
     bar = bar_size.replace(" ", "")
@@ -116,6 +122,10 @@ def assemble_symbol(symbol: str, data_dir: str | Path = ".", bar_size: str = "1 
         out = out[BAR_COLS]
     out.index = out.index.tz_convert(tz)
     out.columns = [c[:1].upper() + c[1:] for c in out.columns]
+    if volume_from is not None and not out.empty:
+        vol = assemble_symbol(volume_from, data_dir, bar_size,
+                              start=start, end=end, tz=tz)
+        out["Volume"] = vol["Volume"].reindex(out.index)
     return out
 
 
@@ -128,11 +138,14 @@ def _main(argv=None):
     p.add_argument("--start", default=None)
     p.add_argument("--end", default=None)
     p.add_argument("--tz", default="UTC", help='fuseau de sortie, ex. "America/New_York"')
+    p.add_argument("--volume-from", default=None,
+                   help="remplace Volume par celui d'un autre symbole téléchargé (ex. SPY)")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     df = assemble_symbol(args.symbol, args.data_dir, args.bar,
-                         args.roll_days, args.start, args.end, tz=args.tz)
+                         args.roll_days, args.start, args.end, tz=args.tz,
+                         volume_from=args.volume_from)
     if df.empty:
         print(f"{args.symbol} : aucune barre")
         return
