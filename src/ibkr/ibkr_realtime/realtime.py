@@ -7,9 +7,9 @@ Colonnes Open, High, Low, Close, Volume, Bar_count, Average (même schéma
 qu'ibkr_hist.assemble) ; index ts en America/New_York.
 
     from ibkr_realtime import fetch_today
-    df = fetch_today("SPY")                          # 09:30 -> maintenant
-    df = fetch_today("ES", with_history=True,        # + historique concaténé
-                     data_dir=r"D:\\Finance\\data\\ibkr\\hist")
+    df = fetch_today("SPY")        # 09:30 -> maintenant
+    df = fetch_today("SPX")        # volume SPY joint automatiquement (indice non négocié)
+    df = fetch_today("ES", with_history=True)   # + historique concaténé (IBKR_HIST)
 
 CLI : python -m ibkr_realtime SPY --port 7496 --account U22094866
 """
@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
+from pathlib import Path
 
 import pandas as pd
 
@@ -24,38 +26,33 @@ try:
     from ibkr_hist.assemble import assemble_symbol
     from ibkr_hist.client import ContractError, IBHistoricalClient
     from ibkr_hist.config import IBConfig, PaceConfig
-    from ibkr_hist.contracts import resolve
+    from ibkr_hist.contracts import SymbolSpec, resolve
     from ibkr_hist.futures import front_month, list_contracts, spec_for
     from ibkr_hist.storage import BAR_COLS, empty_bars
 except ImportError:      # importé comme ibkr.ibkr_realtime depuis src/
     from ibkr.ibkr_hist.assemble import assemble_symbol
     from ibkr.ibkr_hist.client import ContractError, IBHistoricalClient
     from ibkr.ibkr_hist.config import IBConfig, PaceConfig
-    from ibkr.ibkr_hist.contracts import resolve
+    from ibkr.ibkr_hist.contracts import SymbolSpec, resolve
     from ibkr.ibkr_hist.futures import front_month, list_contracts, spec_for
     from ibkr.ibkr_hist.storage import BAR_COLS, empty_bars
+
+try:
+    from constants import IBKR_HIST
+except ImportError:
+    # CLI lancé depuis src/ibkr : src/ (où vit constants.py) n'est pas dans le path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from constants import IBKR_HIST
 
 log = logging.getLogger(__name__)
 NY = "America/New_York"
 
+# Indice sans volume négocié -> proxy ETF usuel (surchargeable via volume_from)
+DEFAULT_VOLUME_PROXY = {"SPX": "SPY"}
 
-def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
-                session_start: str | None = None,
-                with_history: bool = False, data_dir: str = ".",
-                pace_cfg: PaceConfig | None = None,
-                client: IBHistoricalClient | None = None) -> pd.DataFrame:
-    """Barres 1 min du jour même (NY), de session_start à maintenant.
 
-    session_start : "HH:MM" NY ; défaut 09:30 pour actions/indices, 00:00 pour
-    les futures. with_history : concatène l'historique du cache (assemble_symbol
-    sur data_dir) ; le temps réel gagne sur les timestamps communs. Sans cache
-    historique, retourne le temps réel seul (avertissement).
-    client : IBHistoricalClient déjà connecté (sinon connexion temporaire avec
-    ib_cfg ; défaut clientId=22 pour ne pas percuter le downloader hist).
-    """
-    spec = resolve(symbol)
-    now_ny = pd.Timestamp.now(tz=NY)
-    today = now_ny.normalize()
+def _session_params(spec: SymbolSpec, today: pd.Timestamp,
+                    session_start: str | None) -> tuple[pd.Timestamp, bool, str]:
     is_fut = spec.kind in ("future", "contfuture")
     if session_start:
         t = pd.Timestamp(session_start)          # "HH:MM" ou "HH:MM:SS"
@@ -65,6 +62,52 @@ def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
     use_rth = not is_fut and session_start is None
     # durée comptée en SÉANCES chez IBKR : 2 couvre minuit NY même après 18:00
     duration = "2 D" if (is_fut or not use_rth) else "1 D"
+    return start_ny, use_rth, duration
+
+
+def _fetch_session(client: IBHistoricalClient, spec: SymbolSpec,
+                   session_start: str | None = None) -> tuple[pd.DataFrame, SymbolSpec]:
+    """Barres 1 min du jour (NY, minuscules BAR_COLS) + spec résolue (front-month si continu)."""
+    today = pd.Timestamp.now(tz=NY).normalize()
+    start_ny, use_rth, duration = _session_params(spec, today, session_start)
+    if spec.kind == "contfuture":
+        # contrat daté front-month : volume réel, pas de quirks CONTFUT
+        contracts = list_contracts(client.ib, spec.symbol, spec.exchange)
+        if not contracts:
+            raise ContractError(f"Aucune échéance IBKR pour {spec.symbol}")
+        spec = spec_for(front_month(contracts), spec.what_to_show)
+    spec, contract = client.qualify(spec)
+    log.info("%s : %s -> barres depuis %s (RTH=%s, durée=%s)", spec.raw,
+             contract.localSymbol or contract.symbol, start_ny, use_rth, duration)
+    df = client.fetch(contract, end=None, duration=duration, bar_size="1 min",
+                      what_to_show=spec.what_to_show, use_rth=use_rth)
+    if df.empty:
+        return empty_bars(), spec
+    df = df.tz_convert(NY)
+    return df.loc[df.index >= start_ny, BAR_COLS], spec
+
+
+def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
+                session_start: str | None = None,
+                with_history: bool = False, data_dir: str = IBKR_HIST,
+                volume_from: str | None = None,
+                pace_cfg: PaceConfig | None = None,
+                client: IBHistoricalClient | None = None) -> pd.DataFrame:
+    """Barres 1 min du jour même (NY), de session_start à maintenant.
+
+    session_start : "HH:MM" NY ; défaut 09:30 pour actions/indices, 00:00 pour
+    les futures. with_history : concatène l'historique du cache (assemble_symbol
+    sur data_dir, défaut IBKR_HIST de constants.py) ; le temps réel gagne sur les
+    timestamps communs. Sans cache historique, temps réel seul (avertissement).
+    volume_from : symbole dont le volume remplace la colonne Volume, aligné par
+    timestamp (NaN si barre absente), comme dans assemble_symbol. Défaut : SPY
+    pour SPX (indice non négocié) ; "" pour désactiver.
+    client : IBHistoricalClient déjà connecté (sinon connexion temporaire avec
+    ib_cfg ; défaut clientId=22 pour ne pas percuter le downloader hist).
+    """
+    spec = resolve(symbol)
+    if volume_from is None:
+        volume_from = DEFAULT_VOLUME_PROXY.get(spec.symbol) if spec.kind == "index" else None
 
     owns_client = client is None
     if owns_client:
@@ -73,23 +116,13 @@ def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
     try:
         if owns_client:
             client.connect()
-        if spec.kind == "contfuture":
-            # contrat daté front-month : volume réel, pas de quirks CONTFUT
-            contracts = list_contracts(client.ib, spec.symbol, spec.exchange)
-            if not contracts:
-                raise ContractError(f"Aucune échéance IBKR pour {spec.symbol}")
-            spec = spec_for(front_month(contracts), spec.what_to_show)
-        spec, contract = client.qualify(spec)
-        log.info("%s : %s -> barres depuis %s (RTH=%s, durée=%s)", symbol,
-                 contract.localSymbol or contract.symbol, start_ny, use_rth, duration)
-
-        df = client.fetch(contract, end=None, duration=duration, bar_size="1 min",
-                          what_to_show=spec.what_to_show, use_rth=use_rth)
-        if df.empty:
-            out = empty_bars()
-        else:
-            df = df.tz_convert(NY)
-            out = df.loc[df.index >= start_ny, BAR_COLS]
+        out, spec = _fetch_session(client, spec, session_start)
+        if volume_from and not out.empty:
+            vdf, _ = _fetch_session(client, resolve(volume_from))
+            if vdf.empty:
+                log.warning("Volume %s : aucune barre aujourd'hui -> NaN", volume_from)
+            out = out.copy()
+            out["volume"] = vdf["volume"].reindex(out.index)
     finally:
         if owns_client:
             client.close()
@@ -100,11 +133,22 @@ def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
 
     if with_history:
         try:
-            hist = assemble_symbol(spec.symbol, data_dir, bar_size="1 min", tz=NY)
+            hist = assemble_symbol(spec.symbol, data_dir, bar_size="1 min", tz=NY,
+                                   volume_from=volume_from or None)
         except FileNotFoundError:
-            log.warning("Pas d'historique pour %s dans %s -> temps réel seul",
-                        spec.symbol, data_dir)
-            return out
+            if volume_from:
+                log.warning("Historique de %s absent -> volume historique non joint",
+                            volume_from)
+                try:
+                    hist = assemble_symbol(spec.symbol, data_dir, bar_size="1 min", tz=NY)
+                except FileNotFoundError:
+                    hist = None
+            else:
+                hist = None
+            if hist is None:
+                log.warning("Pas d'historique pour %s dans %s -> temps réel seul",
+                            spec.symbol, data_dir)
+                return out
         if hist.empty:
             return out
         if out.empty:
@@ -127,14 +171,17 @@ def _main(argv=None) -> int:
                    help='"HH:MM" NY (défaut : 09:30 actions/indices, 00:00 futures)')
     p.add_argument("--with-history", action="store_true",
                    help="concatène l'historique du cache (assemble_symbol)")
-    p.add_argument("--data-dir", default=".")
+    p.add_argument("--data-dir", default=IBKR_HIST)
+    p.add_argument("--volume-from", default=None,
+                   help="symbole source du volume (défaut : SPY pour SPX ; '' pour désactiver)")
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
     cfg = IBConfig(host=args.host, port=args.port, account=args.account,
                    client_id=args.client_id)
     df = fetch_today(args.symbol, cfg, session_start=args.session_start,
-                     with_history=args.with_history, data_dir=args.data_dir)
+                     with_history=args.with_history, data_dir=args.data_dir,
+                     volume_from=args.volume_from)
     if df.empty:
         print(f"{args.symbol} : aucune barre aujourd'hui "
               f"(marché fermé ou avant l'ouverture ?)")
