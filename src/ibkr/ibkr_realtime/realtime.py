@@ -1,0 +1,149 @@
+"""Données IBKR du jour même, à la minute, en heure de New York.
+
+Snapshot rafraîchi à chaque appel (reqHistoricalData endDateTime="") :
+  - actions/indices (SPY, SPX...) : de l'ouverture RTH 09:30 NY à maintenant ;
+  - futures (ES, NQ...) : de minuit NY à maintenant (session ~23 h).
+Colonnes Open, High, Low, Close, Volume, Bar_count, Average (même schéma
+qu'ibkr_hist.assemble) ; index ts en America/New_York.
+
+    from ibkr_realtime import fetch_today
+    df = fetch_today("SPY")                          # 09:30 -> maintenant
+    df = fetch_today("ES", with_history=True,        # + historique concaténé
+                     data_dir=r"D:\\Finance\\data\\ibkr\\hist")
+
+CLI : python -m ibkr_realtime SPY --port 7496 --account U22094866
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+
+import pandas as pd
+
+try:
+    from ibkr_hist.assemble import assemble_symbol
+    from ibkr_hist.client import ContractError, IBHistoricalClient
+    from ibkr_hist.config import IBConfig, PaceConfig
+    from ibkr_hist.contracts import resolve
+    from ibkr_hist.futures import front_month, list_contracts, spec_for
+    from ibkr_hist.storage import BAR_COLS, empty_bars
+except ImportError:      # importé comme ibkr.ibkr_realtime depuis src/
+    from ibkr.ibkr_hist.assemble import assemble_symbol
+    from ibkr.ibkr_hist.client import ContractError, IBHistoricalClient
+    from ibkr.ibkr_hist.config import IBConfig, PaceConfig
+    from ibkr.ibkr_hist.contracts import resolve
+    from ibkr.ibkr_hist.futures import front_month, list_contracts, spec_for
+    from ibkr.ibkr_hist.storage import BAR_COLS, empty_bars
+
+log = logging.getLogger(__name__)
+NY = "America/New_York"
+
+
+def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
+                session_start: str | None = None,
+                with_history: bool = False, data_dir: str = ".",
+                pace_cfg: PaceConfig | None = None,
+                client: IBHistoricalClient | None = None) -> pd.DataFrame:
+    """Barres 1 min du jour même (NY), de session_start à maintenant.
+
+    session_start : "HH:MM" NY ; défaut 09:30 pour actions/indices, 00:00 pour
+    les futures. with_history : concatène l'historique du cache (assemble_symbol
+    sur data_dir) ; le temps réel gagne sur les timestamps communs. Sans cache
+    historique, retourne le temps réel seul (avertissement).
+    client : IBHistoricalClient déjà connecté (sinon connexion temporaire avec
+    ib_cfg ; défaut clientId=22 pour ne pas percuter le downloader hist).
+    """
+    spec = resolve(symbol)
+    now_ny = pd.Timestamp.now(tz=NY)
+    today = now_ny.normalize()
+    is_fut = spec.kind in ("future", "contfuture")
+    if session_start:
+        t = pd.Timestamp(session_start)          # "HH:MM" ou "HH:MM:SS"
+        start_ny = today + (t - t.normalize())
+    else:
+        start_ny = today if is_fut else today + pd.Timedelta(hours=9, minutes=30)
+    use_rth = not is_fut and session_start is None
+    # durée comptée en SÉANCES chez IBKR : 2 couvre minuit NY même après 18:00
+    duration = "2 D" if (is_fut or not use_rth) else "1 D"
+
+    owns_client = client is None
+    if owns_client:
+        client = IBHistoricalClient(ib_cfg or IBConfig(client_id=22),
+                                    pace_cfg or PaceConfig())
+    try:
+        if owns_client:
+            client.connect()
+        if spec.kind == "contfuture":
+            # contrat daté front-month : volume réel, pas de quirks CONTFUT
+            contracts = list_contracts(client.ib, spec.symbol, spec.exchange)
+            if not contracts:
+                raise ContractError(f"Aucune échéance IBKR pour {spec.symbol}")
+            spec = spec_for(front_month(contracts), spec.what_to_show)
+        spec, contract = client.qualify(spec)
+        log.info("%s : %s -> barres depuis %s (RTH=%s, durée=%s)", symbol,
+                 contract.localSymbol or contract.symbol, start_ny, use_rth, duration)
+
+        df = client.fetch(contract, end=None, duration=duration, bar_size="1 min",
+                          what_to_show=spec.what_to_show, use_rth=use_rth)
+        if df.empty:
+            out = empty_bars()
+        else:
+            df = df.tz_convert(NY)
+            out = df.loc[df.index >= start_ny, BAR_COLS]
+    finally:
+        if owns_client:
+            client.close()
+
+    out.index = out.index.tz_convert(NY)
+    out.index.name = "ts"
+    out.columns = [c[:1].upper() + c[1:] for c in out.columns]
+
+    if with_history:
+        try:
+            hist = assemble_symbol(spec.symbol, data_dir, bar_size="1 min", tz=NY)
+        except FileNotFoundError:
+            log.warning("Pas d'historique pour %s dans %s -> temps réel seul",
+                        spec.symbol, data_dir)
+            return out
+        if hist.empty:
+            return out
+        if out.empty:
+            return hist
+        combined = pd.concat([hist, out]).sort_index()
+        return combined[~combined.index.duplicated(keep="last")]
+    return out
+
+
+def _main(argv=None) -> int:
+    p = argparse.ArgumentParser(
+        prog="python -m ibkr_realtime",
+        description="Barres 1 min du jour même en heure de New York (snapshot IBKR).")
+    p.add_argument("symbol", help="SPY, SPX, ES, NQ... ou future:ES:20270319")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=7496)
+    p.add_argument("--account", default="")
+    p.add_argument("--client-id", type=int, default=22)
+    p.add_argument("--session-start", default=None,
+                   help='"HH:MM" NY (défaut : 09:30 actions/indices, 00:00 futures)')
+    p.add_argument("--with-history", action="store_true",
+                   help="concatène l'historique du cache (assemble_symbol)")
+    p.add_argument("--data-dir", default=".")
+    args = p.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
+    cfg = IBConfig(host=args.host, port=args.port, account=args.account,
+                   client_id=args.client_id)
+    df = fetch_today(args.symbol, cfg, session_start=args.session_start,
+                     with_history=args.with_history, data_dir=args.data_dir)
+    if df.empty:
+        print(f"{args.symbol} : aucune barre aujourd'hui "
+              f"(marché fermé ou avant l'ouverture ?)")
+        return 0
+    print(f"\n{args.symbol} : {len(df)} barres, {df.index.min()} -> {df.index.max()}")
+    print(df.head(3))
+    print(df.tail(3))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
