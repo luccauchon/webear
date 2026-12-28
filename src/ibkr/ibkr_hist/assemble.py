@@ -9,6 +9,7 @@ recouvrent. Prix BRUTS, non ajustés aux rolls (sauts de prix aux rolls).
     from ibkr_hist.assemble import assemble_symbol
     df = assemble_symbol("ES", r"D:\\Finance\\data\\ibkr\\hist")
     df = assemble_symbol("SPX", r"D:\\Finance\\data\\ibkr\\hist", start="2026-12-01")
+    df = assemble_symbol("SPX", r"D:\\Finance\\data\\ibkr\\hist", tz="America/New_York")
 
 CLI : python -m ibkr_hist.assemble ES --data-dir D:/Finance/data/ibkr/hist
 """
@@ -62,11 +63,13 @@ def list_symbol_keys(store: ParquetStore, symbol: str,
 
 def assemble_symbol(symbol: str, data_dir: str | Path = ".", bar_size: str = "1 min",
                     roll_days: int = DEFAULT_ROLL_DAYS,
-                    start=None, end=None) -> pd.DataFrame:
-    """Un seul DataFrame UTC (BAR_COLS) pour le symbole, tous contrats confondus.
+                    start=None, end=None, tz: str = "UTC") -> pd.DataFrame:
+    """Un seul DataFrame (BAR_COLS) pour le symbole, tous contrats confondus.
 
-    start/end : bornes optionnelles [start, end). roll_days : règle de roll
-    utilisée pour borner chaque contrat daté (défaut 8, comme au téléchargement).
+    start/end : bornes optionnelles [start, end), interprétées en UTC.
+    roll_days : règle de roll pour borner chaque contrat daté (défaut 8, comme
+    au téléchargement). tz : fuseau de l'index en sortie (défaut "UTC" ;
+    ex. "America/New_York" — heures d'été/hiver gérées).
     Lève FileNotFoundError si aucun dossier ne correspond.
     """
     store = ParquetStore(data_dir)
@@ -101,14 +104,17 @@ def assemble_symbol(symbol: str, data_dir: str | Path = ".", bar_size: str = "1 
                 frames.append(df)
 
     if not frames:
-        return empty_bars()
-    out = pd.concat(frames).sort_index()
-    out = out[~out.index.duplicated(keep="first")]
-    if start is not None:
-        out = out.loc[out.index >= as_utc(start)]
-    if end is not None:
-        out = out.loc[out.index < as_utc(end)]
-    return out[BAR_COLS]
+        out = empty_bars()
+    else:
+        out = pd.concat(frames).sort_index()
+        out = out[~out.index.duplicated(keep="first")]
+        if start is not None:
+            out = out.loc[out.index >= as_utc(start)]
+        if end is not None:
+            out = out.loc[out.index < as_utc(end)]
+        out = out[BAR_COLS]
+    out.index = out.index.tz_convert(tz)
+    return out
 
 
 def _main(argv=None):
@@ -119,11 +125,12 @@ def _main(argv=None):
     p.add_argument("--roll-days", type=int, default=DEFAULT_ROLL_DAYS)
     p.add_argument("--start", default=None)
     p.add_argument("--end", default=None)
+    p.add_argument("--tz", default="UTC", help='fuseau de sortie, ex. "America/New_York"')
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     df = assemble_symbol(args.symbol, args.data_dir, args.bar,
-                         args.roll_days, args.start, args.end)
+                         args.roll_days, args.start, args.end, tz=args.tz)
     if df.empty:
         print(f"{args.symbol} : aucune barre")
         return
