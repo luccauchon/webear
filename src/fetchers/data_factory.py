@@ -1,6 +1,7 @@
 from constants import FYAHOO__OUTPUTFILENAME_DAY, FYAHOO__OUTPUTFILENAME_MONTH, FYAHOO__OUTPUTFILENAME_WEEK, FYAHOO__OUTPUTFILENAME_QUARTER, FYAHOO__OUTPUTFILENAME_YEAR
-from constants import BASE_YFINANCE_1MIN_DAILY_SERIALIZER_DIR, EMAIL_SENDER_WEBEAR, PWD_GOOGLE_API, MOOMOO__PROXY_SPX_FILENAME
+from constants import BASE_YFINANCE_1MIN_DAILY_SERIALIZER_DIR, EMAIL_SENDER_WEBEAR, PWD_GOOGLE_API, MOOMOO__PROXY_SPX_FILENAME, IBKR_HIST
 from utils import DATASET_AVAILABLE, get_filename_for_dataset, get_dataset_timeframe
+from ibkr.ibkr_hist.assemble import assemble_symbol
 import numpy as np
 import os
 import pandas as pd
@@ -167,145 +168,136 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
     _realtime_data = _args.get("realtime", False)
     _get_vix = _args.get("get_vix", False)
     _proxy_spx = _args.get("proxy_spx", False)
+    assert _proxy_spx == False
+    _use_ibkr_hist = _args.get("ibkr_hist", False)
     _filter_per_day = _args.get("filter_per_day", [])
     _flatten_multi_index = _args.get("flatten_multi_index", False)
     _remove_multi_index = _args.get("remove_multi_index", False)
     _meta_info, df_main, df_vix = "", None, None
-    if _proxy_spx:  # Préséance sur realtime
-        assert _ticker in ["^GSPC"]
-        assert _dataset_id.startswith("intraday")
-        df_all = pd.read_parquet(MOOMOO__PROXY_SPX_FILENAME)
-        _n_minutes = get_dataset_timeframe(_dataset_id)
-        tuples = [("Adj Close", "^GSPC"),("Close", "^GSPC"),("High", "^GSPC"),("Low", "^GSPC"),("Open", "^GSPC"),("Volume", "^GSPC"),]
-        df_main = df_all[tuples].copy()
-        if _n_minutes > 1:
-            df_main = resample_candles(df=df_main, n_minutes=_n_minutes, ticker=_ticker)
-        if _get_vix:
-            tuples = [("Adj Close", "^VIX"),("Close", "^VIX"),("High", "^VIX"),("Low", "^VIX"),("Open", "^VIX"),("Volume", "^VIX"),]
-            df_vix = df_all[tuples].copy()
+    if _realtime_data:
+        if _dataset_id.startswith("intraday"):
+            assert _ticker in ["^GSPC"]
+            df_spx_main_local    = get_1_minute_df(verbose=False, SPX=True)
+            df_realtime          = factory_df_SPY_SPX_VIX_NDX_at_minutes(period='2d', vix=True, spy=False, spx=True, ndx=False)
+            df_spx_main_realtime = df_realtime['spx']
+
+            def _combine_2df(df_a, df_b):
+                # 1. Fusionner les deux DataFrames (l'un en dessous de l'autre)
+                df_combined = pd.concat([df_a, df_b])
+
+                # 2. Supprimer les doublons basés sur l'index (la date/heure)
+                # 'keep="last"' conserve la donnée en temps réel la plus récente en cas de chevauchement
+                df_new = df_combined[~df_combined.index.duplicated(keep="last")]
+
+                # 3. Optionnel : Trier par ordre chronologique pour s'assurer que le flux reste linéaire
+                df_new = df_new.sort_index()
+                return df_new
+            df_main = _combine_2df(df_a=df_spx_main_local, df_b=df_spx_main_realtime)
+
+            if _get_vix:
+                df_vix_main_local = get_1_minute_df(verbose=False, SPX=False, VIX=True)
+                df_vix_main_realtime = df_realtime['vix']
+                df_vix = _combine_2df(df_a=df_vix_main_local, df_b=df_vix_main_realtime)
+
+            _n_minutes = get_dataset_timeframe(_dataset_id)
             if _n_minutes > 1:
-                df_vix = resample_candles(df=df_vix, n_minutes=_n_minutes, ticker="^VIX")
-    else:
-        if _realtime_data:
-            if _dataset_id.startswith("intraday"):
-                assert _ticker in ["^GSPC"]
-                df_spx_main_local    = get_1_minute_df(verbose=False, SPX=True)
-                df_realtime          = factory_df_SPY_SPX_VIX_NDX_at_minutes(period='2d', vix=True, spy=False, spx=True, ndx=False)
-                df_spx_main_realtime = df_realtime['spx']
-
-                def _combine_2df(df_a, df_b):
-                    # 1. Fusionner les deux DataFrames (l'un en dessous de l'autre)
-                    df_combined = pd.concat([df_a, df_b])
-
-                    # 2. Supprimer les doublons basés sur l'index (la date/heure)
-                    # 'keep="last"' conserve la donnée en temps réel la plus récente en cas de chevauchement
-                    df_new = df_combined[~df_combined.index.duplicated(keep="last")]
-
-                    # 3. Optionnel : Trier par ordre chronologique pour s'assurer que le flux reste linéaire
-                    df_new = df_new.sort_index()
-                    return df_new
-                df_main = _combine_2df(df_a=df_spx_main_local, df_b=df_spx_main_realtime)
-
-                if _get_vix:
-                    df_vix_main_local = get_1_minute_df(verbose=False, SPX=False, VIX=True)
-                    df_vix_main_realtime = df_realtime['vix']
-                    df_vix = _combine_2df(df_a=df_vix_main_local, df_b=df_vix_main_realtime)
-
-                _n_minutes = get_dataset_timeframe(_dataset_id)
+                df_main = resample_candles_enhanced(df=df_main, n_minutes=int(_n_minutes), ticker=_ticker)
+            if _get_vix:
                 if _n_minutes > 1:
-                    df_main = resample_candles_enhanced(df=df_main, n_minutes=int(_n_minutes), ticker=_ticker)
-                if _get_vix:
-                    if _n_minutes > 1:
-                        df_vix = resample_candles(df=df_vix, n_minutes=_n_minutes, ticker="^VIX")
-            else:
-                assert _ticker in ["^GSPC"]
-                if _dataset_id not in DATASET_AVAILABLE:
-                    # Style: day_heikinashi or day_2B or extraday-12days
-                    _dataset_id, _meta_info = re.split(r"[-_]", _dataset_id, maxsplit=1)
-                    assert _dataset_id in DATASET_AVAILABLE + ["extraday"]
-                daily_data_cache, weekly_data_cache, monthly_data_cache, quaterly_data_cache, yearly_data_cache = fyahoo_realtime() if _get_vix else fyahoo_realtime(tickers=[_ticker])
-                the_vix = None
-                if _dataset_id in ["day", "extraday"]:
-                    df_main = daily_data_cache[_ticker].sort_index().copy()
-                    if _get_vix: the_vix = daily_data_cache["^VIX"]
-                elif _dataset_id == "week":
-                    df_main = weekly_data_cache[_ticker].sort_index().copy()
-                    if _get_vix: the_vix = weekly_data_cache["^VIX_MEAN"]
-                elif _dataset_id == "month":
-                    df_main = monthly_data_cache[_ticker].sort_index().copy()
-                    if _get_vix: the_vix = monthly_data_cache["^VIX_MEAN"]
-                elif _dataset_id == "quarter":
-                    df_main = quaterly_data_cache[_ticker].sort_index().copy()
-                    if _get_vix: the_vix = quaterly_data_cache["^VIX"]
-                elif _dataset_id == "year":
-                    df_main = yearly_data_cache[_ticker].sort_index().copy()
-                    if _get_vix: the_vix = yearly_data_cache["^VIX"]
-                if _get_vix:
-                    df_vix = the_vix.sort_index().copy()
-                assert _clip_n_before == 0
-                if _dataset_id.startswith("extraday"):
-                    assert _ticker in ["^GSPC"]
-                    _n_days = get_dataset_timeframe(_dataset_id=f"extraday-{_meta_info}")
-                    assert _n_days > 0
-                    incomplete_at_start = _args.get("incomplete_at_start", False)
-                    if _get_vix:
-                        # Trouver les dates communes aux deux DataFrames
-                        common_dates = df_main.index.intersection(df_vix.index)
-                        # Filtrer les DataFrames sur ces dates communes
-                        df_main = df_main.loc[common_dates]
-                        df_vix  = df_vix.loc[common_dates]
-                        # Maintenant, vous pouvez rééchantillonner en toute sécurité
-                        df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
-                        df_vix  = resample_custom_p_days(df=df_vix, ticker="^VIX", p=_n_days, incomplete_at_start=incomplete_at_start)
-                    else:
-                        df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
+                    df_vix = resample_candles(df=df_vix, n_minutes=_n_minutes, ticker="^VIX")
         else:
-            if _dataset_id.startswith("intraday"):
-                assert _ticker in ["^GSPC", "SPY"]
-                _n_minutes = get_dataset_timeframe(_dataset_id)
-                df_main = get_1_minute_df(verbose=False, SPX=_ticker in ["^GSPC"], SPY=_ticker in ["SPY"], NDX=False, VIX=False)
-                if _n_minutes > 1:
-                    df_main = resample_candles_enhanced(df=df_main, n_minutes=_n_minutes, ticker=_ticker)
+            assert _ticker in ["^GSPC"]
+            if _dataset_id not in DATASET_AVAILABLE:
+                # Style: day_heikinashi or day_2B or extraday-12days
+                _dataset_id, _meta_info = re.split(r"[-_]", _dataset_id, maxsplit=1)
+                assert _dataset_id in DATASET_AVAILABLE + ["extraday"]
+            daily_data_cache, weekly_data_cache, monthly_data_cache, quaterly_data_cache, yearly_data_cache = fyahoo_realtime() if _get_vix else fyahoo_realtime(tickers=[_ticker])
+            the_vix = None
+            if _dataset_id in ["day", "extraday"]:
+                df_main = daily_data_cache[_ticker].sort_index().copy()
+                if _get_vix: the_vix = daily_data_cache["^VIX"]
+            elif _dataset_id == "week":
+                df_main = weekly_data_cache[_ticker].sort_index().copy()
+                if _get_vix: the_vix = weekly_data_cache["^VIX_MEAN"]
+            elif _dataset_id == "month":
+                df_main = monthly_data_cache[_ticker].sort_index().copy()
+                if _get_vix: the_vix = monthly_data_cache["^VIX_MEAN"]
+            elif _dataset_id == "quarter":
+                df_main = quaterly_data_cache[_ticker].sort_index().copy()
+                if _get_vix: the_vix = quaterly_data_cache["^VIX"]
+            elif _dataset_id == "year":
+                df_main = yearly_data_cache[_ticker].sort_index().copy()
+                if _get_vix: the_vix = yearly_data_cache["^VIX"]
+            if _get_vix:
+                df_vix = the_vix.sort_index().copy()
+            assert _clip_n_before == 0
+            if _dataset_id.startswith("extraday"):
+                assert _ticker in ["^GSPC"]
+                _n_days = get_dataset_timeframe(_dataset_id=f"extraday-{_meta_info}")
+                assert _n_days > 0
+                incomplete_at_start = _args.get("incomplete_at_start", False)
                 if _get_vix:
-                    df_vix = get_1_minute_df(verbose=False, SPX=False, SPY=False, VIX=True)
-                    if _n_minutes > 1:
-                        df_vix = resample_candles(df=df_vix, n_minutes=_n_minutes, ticker="^VIX")
-            elif _dataset_id.startswith("tradingview"):
-                _n_minutes = get_dataset_timeframe(_dataset_id)
-                assert 1 == _n_minutes
-                df_main = joblib.load(r"D:\Finance\data\tradingview\joblib\mes_df_fusionne.joblib")
-                assert not _get_vix
+                    # Trouver les dates communes aux deux DataFrames
+                    common_dates = df_main.index.intersection(df_vix.index)
+                    # Filtrer les DataFrames sur ces dates communes
+                    df_main = df_main.loc[common_dates]
+                    df_vix  = df_vix.loc[common_dates]
+                    # Maintenant, vous pouvez rééchantillonner en toute sécurité
+                    df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
+                    df_vix  = resample_custom_p_days(df=df_vix, ticker="^VIX", p=_n_days, incomplete_at_start=incomplete_at_start)
+                else:
+                    df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
+    else:
+        if _dataset_id.startswith("intraday"):
+            assert _ticker in ["^GSPC", "SPY"]
+            _n_minutes = get_dataset_timeframe(_dataset_id)
+            if _use_ibkr_hist:
+                assert _ticker in ["^GSPC"]
+                df_main = assemble_symbol("SPX", IBKR_HIST, tz="America/New_York")  # IDX_SPX_CBOE
             else:
-                if _dataset_id not in DATASET_AVAILABLE:
-                    # Style: day_heikinashi or day_2B or extraday-...
-                    _dataset_id, _meta_info = re.split(r"[-_]", _dataset_id, maxsplit=1)
-                    assert _dataset_id in DATASET_AVAILABLE + ["extraday"]
-                with open(get_filename_for_dataset(_dataset_id if _dataset_id in DATASET_AVAILABLE else "day", older_dataset=None), 'rb') as f:
-                    _master_data_cache = pickle.load(f)
-                assert _master_data_cache is not None
-                df_main = _master_data_cache[_ticker].sort_index().copy()
+                df_main = get_1_minute_df(verbose=False, SPX=_ticker in ["^GSPC"], SPY=_ticker in ["SPY"], NDX=False, VIX=False)
+            if _n_minutes > 1:
+                df_main = resample_candles_enhanced(df=df_main, n_minutes=_n_minutes, ticker=_ticker)
+            if _get_vix:
+                df_vix = get_1_minute_df(verbose=False, SPX=False, SPY=False, VIX=True)
+                if _n_minutes > 1:
+                    df_vix = resample_candles(df=df_vix, n_minutes=_n_minutes, ticker="^VIX")
+        elif _dataset_id.startswith("tradingview"):
+            _n_minutes = get_dataset_timeframe(_dataset_id)
+            assert 1 == _n_minutes
+            df_main = joblib.load(r"D:\Finance\data\tradingview\joblib\mes_df_fusionne.joblib")
+            assert not _get_vix
+        else:
+            if _dataset_id not in DATASET_AVAILABLE:
+                # Style: day_heikinashi or day_2B or extraday-...
+                _dataset_id, _meta_info = re.split(r"[-_]", _dataset_id, maxsplit=1)
+                assert _dataset_id in DATASET_AVAILABLE + ["extraday"]
+            with open(get_filename_for_dataset(_dataset_id if _dataset_id in DATASET_AVAILABLE else "day", older_dataset=None), 'rb') as f:
+                _master_data_cache = pickle.load(f)
+            assert _master_data_cache is not None
+            df_main = _master_data_cache[_ticker].sort_index().copy()
+            if _clip_n_before > 0:
+                df_main = df_main.iloc[:-_clip_n_before].copy()
+            if _get_vix:
+                df_vix = _master_data_cache["^VIX"].sort_index().copy()
                 if _clip_n_before > 0:
-                    df_main = df_main.iloc[:-_clip_n_before].copy()
+                    df_vix = df_vix.iloc[:-_clip_n_before].copy()
+            if _dataset_id.startswith("extraday"):
+                assert _ticker in ["^GSPC"]
+                _n_days = get_dataset_timeframe(_dataset_id=f"extraday-{_meta_info}")
+                assert _n_days > 0
+                incomplete_at_start = _args.get("incomplete_at_start", False)
                 if _get_vix:
-                    df_vix = _master_data_cache["^VIX"].sort_index().copy()
-                    if _clip_n_before > 0:
-                        df_vix = df_vix.iloc[:-_clip_n_before].copy()
-                if _dataset_id.startswith("extraday"):
-                    assert _ticker in ["^GSPC"]
-                    _n_days = get_dataset_timeframe(_dataset_id=f"extraday-{_meta_info}")
-                    assert _n_days > 0
-                    incomplete_at_start = _args.get("incomplete_at_start", False)
-                    if _get_vix:
-                        # Trouver les dates communes aux deux DataFrames
-                        common_dates = df_main.index.intersection(df_vix.index)
-                        # Filtrer les DataFrames sur ces dates communes
-                        df_main = df_main.loc[common_dates]
-                        df_vix  = df_vix.loc[common_dates]
-                        # Maintenant, vous pouvez rééchantillonner en toute sécurité
-                        df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
-                        df_vix  = resample_custom_p_days(df=df_vix, ticker="^VIX", p=_n_days, incomplete_at_start=incomplete_at_start)
-                    else:
-                        df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
+                    # Trouver les dates communes aux deux DataFrames
+                    common_dates = df_main.index.intersection(df_vix.index)
+                    # Filtrer les DataFrames sur ces dates communes
+                    df_main = df_main.loc[common_dates]
+                    df_vix  = df_vix.loc[common_dates]
+                    # Maintenant, vous pouvez rééchantillonner en toute sécurité
+                    df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
+                    df_vix  = resample_custom_p_days(df=df_vix, ticker="^VIX", p=_n_days, incomplete_at_start=incomplete_at_start)
+                else:
+                    df_main = resample_custom_p_days(df=df_main, ticker=_ticker, p=_n_days, incomplete_at_start=incomplete_at_start)
     assert df_main is not None
     if _convert_to_heikin_ashi:
         _tmp_n1 = len(df_main.dropna())

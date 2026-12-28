@@ -64,8 +64,9 @@ def list_symbol_keys(store: ParquetStore, symbol: str,
 def assemble_symbol(symbol: str, data_dir: str | Path = ".", bar_size: str = "1 min",
                     roll_days: int = DEFAULT_ROLL_DAYS,
                     start=None, end=None, tz: str = "UTC") -> pd.DataFrame:
-    """Un seul DataFrame (BAR_COLS) pour le symbole, tous contrats confondus.
+    """Un seul DataFrame pour le symbole, tous contrats confondus.
 
+    Colonnes : Open, High, Low, Close, Volume, Bar_count, Average (index ts).
     start/end : bornes optionnelles [start, end), interprétées en UTC.
     roll_days : règle de roll pour borner chaque contrat daté (défaut 8, comme
     au téléchargement). tz : fuseau de l'index en sortie (défaut "UTC" ;
@@ -114,6 +115,7 @@ def assemble_symbol(symbol: str, data_dir: str | Path = ".", bar_size: str = "1 
             out = out.loc[out.index < as_utc(end)]
         out = out[BAR_COLS]
     out.index = out.index.tz_convert(tz)
+    out.columns = [c[:1].upper() + c[1:] for c in out.columns]
     return out
 
 

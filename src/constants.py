@@ -30,6 +30,7 @@ BASE_YFINANCE_DIR                        = rf"{THE_DRIVE}:\Finance\data\yfinance
 BASE_FORECAST_DIR                        = rf"{THE_DRIVE}:\Finance\data\forecast"
 HISTORIAN_ARGUS                          = rf"{THE_DRIVE}:\Finance\data\historian\argus"
 TRADINGVIEW_BASEDIR                      = rf"{THE_DRIVE}:\Finance\data\tradingview"
+IBKR_HIST                                = rf"{THE_DRIVE}:\Finance\data\ibkr\hist"
 if IS_RUNNING_ON_CASIR:
     BASE_YFINANCE_DIR                       = "/gpfs/groups/gc014b/cj3272/experiences/yfinance"
     BASE_FORECAST_DIR                       = "/gpfs/groups/gc014b/cj3272/experiences/forecast"
