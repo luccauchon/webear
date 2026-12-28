@@ -253,7 +253,7 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
             _n_minutes = get_dataset_timeframe(_dataset_id)
             if _use_ibkr_hist:
                 assert _ticker in ["^GSPC"]
-                df_main = assemble_symbol("SPX", IBKR_HIST, tz="America/New_York")  # IDX_SPX_CBOE
+                df_main = assemble_symbol("SPX", IBKR_HIST, tz="America/New_York", volume_from="SPY")  # IDX_SPX_CBOE
             else:
                 df_main = get_1_minute_df(verbose=False, SPX=_ticker in ["^GSPC"], SPY=_ticker in ["SPY"], NDX=False, VIX=False)
             if _n_minutes > 1:
