@@ -170,8 +170,9 @@ class Downloader:
             wanted = self._missing_days(spec.key, days)
             if not wanted:                              # === SKIP DISQUE ===
                 rep.days_skipped += len(days)
-                cursor = block_start
-                continue
+                empty_streak = 0                        # bloc caché = pas de requête : coupe la
+                cursor = block_start                    # série de vides (sinon --refresh-empty
+                continue                                # accumule les fériés -> faux arrêt profondeur)
 
             now = pd.Timestamp.now(tz="UTC")
             df = self.client.fetch(

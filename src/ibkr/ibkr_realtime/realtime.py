@@ -153,8 +153,12 @@ def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
             return out
         if out.empty:
             return hist
-        combined = pd.concat([hist, out]).sort_index()
-        return combined[~combined.index.duplicated(keep="last")]
+        combined = pd.concat([hist, out])
+        # dédoublonner AVANT le tri : sort_index (quicksort) n'est pas stable et
+        # mélangerait l'ordre hist/temps réel ; concaténé en dernier, le temps
+        # réel doit gagner sur les timestamps communs
+        combined = combined[~combined.index.duplicated(keep="last")]
+        return combined.sort_index()
     return out
 
 
