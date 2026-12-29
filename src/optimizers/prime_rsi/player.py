@@ -112,7 +112,7 @@ def entry(args):
             current_price = result['current_price']
             target_price = result['target_price']
             target_date = result['target_date']
-            put_strike, call_strike = result['put_strike_pct'], result['call_strike_pct']
+            put_strike, call_strike = result['put_strike_atr'], result['call_strike_atr']
             results.append({
                 "file": file_path.name,
                 "signal": signal,
@@ -166,9 +166,9 @@ def entry(args):
         assert optimize in ["buy_wr", "sell_wr"]
         method = str(res["method"])
         info = f"{res['ticker']:<8}::{res['dataset_id']:<8}::{res['lookahead']:<3}"
-        threshold = f"{res['put_threshold']}"
+        threshold = f"{res['put_threshold']:g} ATR"
         if optimize == "sell_wr":
-            threshold = f"{res['call_threshold']}"
+            threshold = f"{res['call_threshold']:g} ATR"
         table_rows.append([info, sig, current_price, current_date, target_price, target_date, train_win_rate, val_win_rate, optimize, method, threshold])
 
     # Calculate column widths

@@ -58,13 +58,17 @@ Signals are evaluated based on forward-looking price action over a defined
 
 - BUY Signals (Put Credit Spread Simulation):
   Generates a bullish signal. To "win", the underlying asset's price must
-  remain ABOVE a specified `put_strike_pct` (e.g., 0.96 * entry_price)
+  remain ABOVE the put strike = entry_price - put_strike_atr * ATR14
+  (Wilder ATR-14 of the dataset candles, taken at the signal bar)
   throughout the lookahead window (or at final close, depending on the method).
 
 - SELL Signals (Call Credit Spread Simulation):
   Generates a bearish signal. To "win", the underlying asset's price must
-  remain BELOW a specified `call_strike_pct` (e.g., 1.04 * entry_price)
+  remain BELOW the call strike = entry_price + call_strike_atr * ATR14
   throughout the lookahead window (or at final close).
+
+Strikes are volatility-adaptive (a fixed distance in ATR units), which keeps
+the target stationary across volatility regimes and price scales.
 
 Evaluation methods include:
   - 'final_close': Only the closing price at the end of the lookahead window matters.
@@ -90,7 +94,7 @@ ALGORITHM FLOW:
      of future price indices `[n_signals, lookahead_bars]`.
    - Evaluates win conditions simultaneously across all signals without slow
      Python `for` loops, comparing future Highs/Lows/Closes against the
-     calculated strike prices (`entry_price * strike_pct`).
+     calculated strike prices (`entry_price -/+ strike_atr * ATR14`).
    - Computes Win Rate (Wins / Total Signals) and Signal Density.
 
 4. Hyperparameter Optimization (Optuna):
@@ -180,6 +184,133 @@ def safe_ta_indicator(func, series, default_fill=np.nan, **kwargs):
         return pd.Series(default_fill, index=series.index, name=series.name)
 
 
+def compute_atr14(df, high_col, low_col, close_col):
+    """
+    Wilder ATR-14 on the dataset candles (same convention as quant_morning_alpha_miner):
+    TR = max(H-L, |H-prevC|, |L-prevC|), smoothed with ewm(alpha=1/14, adjust=False).
+    Causal: bar t only uses bars <= t. The first 13 values are NaN (warmup).
+    """
+    prev_close = df[close_col].shift(1)
+    tr = pd.concat([
+        df[high_col] - df[low_col],
+        (df[high_col] - prev_close).abs(),
+        (df[low_col] - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+
+
+@njit(cache=True)
+def _apply_cooldown_kernel(signals, cooldown):
+    res = signals.copy()
+    last_kept = -1
+    for i in range(res.shape[0]):
+        if res[i]:
+            if last_kept >= 0 and i - last_kept <= cooldown:
+                res[i] = False
+            else:
+                last_kept = i
+    return res
+
+
+@njit(cache=True)
+def _win_rate_kernel(buy_positions, sell_positions, close_prices, high_prices, low_prices, atr_prices,
+                     lookahead, put_mult, call_mult, touched, lo, hi):
+    """
+    Win/loss counts for signals whose position is in [lo, hi).
+    BUY wins if price stays ABOVE strike = entry - put_mult*ATR14;
+    SELL wins if price stays BELOW strike = entry + call_mult*ATR14.
+    Signals without enough lookahead or with NaN ATR are excluded (not labeled losses).
+    Negated comparisons (`not (x > strike)`) preserve the NaN semantics of the
+    original np.all(... > strike) / (... < strike) vectorized expressions.
+    """
+    n_rows = close_prices.shape[0]
+    buy_wins = 0
+    total_buy = 0
+    for i in range(buy_positions.shape[0]):
+        p = buy_positions[i]
+        if p < lo or p >= hi:
+            continue
+        if p + 1 + lookahead > n_rows:
+            continue
+        atr = atr_prices[p]
+        if np.isnan(atr):
+            continue
+        strike = close_prices[p] - put_mult * atr
+        total_buy += 1
+        win = True
+        if touched:
+            for j in range(p + 1, p + 1 + lookahead):
+                if not (low_prices[j] > strike):
+                    win = False
+                    break
+        else:
+            if not (close_prices[p + lookahead] > strike):
+                win = False
+        if win:
+            buy_wins += 1
+
+    sell_wins = 0
+    total_sell = 0
+    for i in range(sell_positions.shape[0]):
+        p = sell_positions[i]
+        if p < lo or p >= hi:
+            continue
+        if p + 1 + lookahead > n_rows:
+            continue
+        atr = atr_prices[p]
+        if np.isnan(atr):
+            continue
+        strike = close_prices[p] + call_mult * atr
+        total_sell += 1
+        win = True
+        if touched:
+            for j in range(p + 1, p + 1 + lookahead):
+                if not (high_prices[j] < strike):
+                    win = False
+                    break
+        else:
+            if not (close_prices[p + lookahead] < strike):
+                win = False
+        if win:
+            sell_wins += 1
+
+    return buy_wins, sell_wins, total_buy, total_sell
+
+
+def _aggregate_confluence(df, cols, min_confluence):
+    """numpy equivalent of df[cols].fillna(False).sum(axis=1) >= min_confluence (much faster)."""
+    if len(cols) == 0:
+        return np.zeros(len(df), dtype=bool)
+    mat = np.column_stack([df[c].fillna(False).to_numpy(dtype=bool) for c in cols])
+    return mat.sum(axis=1) >= min_confluence
+
+
+# Order matches the strategy functions' write order so the dataframe schema is unchanged.
+_INDICATOR_COLUMNS = [
+    'RSI', 'RSI_EMA_10', 'SMA_50',
+    'Setup_Pullback_50_Buy', 'Setup_Pullback_50_Sell', 'Setup_EMA_Cross_Buy', 'Setup_EMA_Cross_Sell',
+    'Strategy_MA_Confluence_Buy',
+    'Price_Low', 'Price_High', 'RSI_Low', 'RSI_High',
+    'Regular_Bullish_Div', 'Regular_Bearish_Div', 'Hidden_Bullish_Div', 'Hidden_Bearish_Div',
+    'Fib_50', 'Fib_618', 'In_Golden_Zone', 'Strategy_Fib_RSI_Buy',
+    'Setup_MACD_Buy', 'Setup_MACD_Sell', 'Setup_BB_Buy', 'Setup_BB_Sell',
+    'Setup_Vol_Buy', 'Setup_Vol_Sell', 'Setup_Stoch_Buy', 'Setup_Stoch_Sell',
+    'Setup_VWAP_Buy', 'Setup_VWAP_Sell',
+    'Signal_Buy', 'Signal_Sell', 'ATR_14',
+]
+
+
+def preallocate_indicator_columns(df, ticker):
+    """
+    Create the indicator columns up front so per-trial writes are overwrites instead of
+    MultiIndex inserts (each insert rebuilds the column engine: ~200us vs ~50us per write).
+    """
+    for name in _INDICATOR_COLUMNS:
+        col = (name, ticker)
+        if col not in df.columns:
+            df[col] = np.nan
+
+
 # ==============================================================================
 # 🎯 STRATEGY OPTIMIZER & REAL-TIME MONITOR
 # ==============================================================================
@@ -210,9 +341,9 @@ def safe_ta_indicator(func, series, default_fill=np.nan, **kwargs):
 #                           thresholds to narrow down signal quantity and increase selectivity.
 #
 # 🎯 EVALUATION LOGIC:
-#   • BUY Signal  → Price must stay ABOVE put_strike_pct (e.g., 0.96×)
+#   • BUY Signal  → Price must stay ABOVE put strike = entry - put_strike_atr×ATR14
 #                   within lookahead_bars → simulates profitable put credit spread
-#   • SELL Signal → Price must stay BELOW call_strike_pct (e.g., 1.04×)
+#   • SELL Signal → Price must stay BELOW call strike = entry + call_strike_atr×ATR14
 #                   within lookahead_bars → simulates profitable call credit spread
 #
 # ⚙️ OPTIMIZATION (Optuna):
@@ -433,19 +564,7 @@ def apply_cooldown(signals, cooldown):
     """
     if cooldown <= 0:
         return signals
-    res = signals.copy()
-    indices = np.where(res)[0]
-    if len(indices) == 0:
-        return res
-
-    keep = [indices[0]]
-    for idx in indices[1:]:
-        if idx - keep[-1] > cooldown:
-            keep.append(idx)
-
-    res[:] = False
-    res[keep] = True
-    return res
+    return _apply_cooldown_kernel(np.asarray(signals, dtype=np.bool_), cooldown)
 
 
 def wilson_lower_bound(wins, n, z=1.96):
@@ -481,10 +600,10 @@ def calculate_overlap_penalty(signal_indices, lookahead_bars):
     return overlap_ratio
 
 
-def calculate_win_rates_vectorized(df, _args, close_col, high_col, low_col):
+def calculate_win_rates_vectorized(df, _args, close_col, high_col, low_col, pos_range=None):
     """
-    Vectorized version: evaluates all signals simultaneously using NumPy broadcasting.
-    ~10-100x faster than loop-based version for typical datasets.
+    NumPy/numba evaluation of all signals, optionally restricted to positions in
+    pos_range=(lo, hi) (used for TimeSeriesSplit folds without mutating the dataframe).
     """
     if _args.lookahead_bars <= 0:
         return 0.0, 0.0, 0.0, 0, 0, 0, 0
@@ -496,70 +615,20 @@ def calculate_win_rates_vectorized(df, _args, close_col, high_col, low_col):
     close_prices = df[close_col].to_numpy()
     high_prices = df[high_col].to_numpy()
     low_prices = df[low_col].to_numpy()
+    atr_col = ('ATR_14', _args.ticker)
+    if atr_col not in df.columns or df[atr_col].isna().all():
+        df[atr_col] = compute_atr14(df, high_col, low_col, close_col)
+    atr_prices = df[atr_col].to_numpy()
 
     # Get signal positions as integer indices
     buy_positions = np.where(df[buy_sig_col].to_numpy())[0]
     sell_positions = np.where(df[sell_sig_col].to_numpy())[0]
 
-    lookahead = _args.lookahead_bars
-    method = _args.method
-    n_rows = len(df)
-
-    # ============ BUY SIGNALS ============
-    if len(buy_positions) > 0:
-        # Filter positions with sufficient lookahead data
-        valid_buy_mask = buy_positions + 1 + lookahead <= n_rows
-        valid_buy_pos = buy_positions[valid_buy_mask]
-
-        if len(valid_buy_pos) > 0:
-            entry_prices = close_prices[valid_buy_pos]
-            strikes = entry_prices * _args.put_strike_pct
-
-            # Create 2D index array: [n_signals, lookahead]
-            future_idx = valid_buy_pos[:, None] + np.arange(1, lookahead + 1)
-
-            if method == "final_close":
-                future_closes = close_prices[future_idx]
-                buy_success = future_closes[:, -1] > strikes  # Shape: (n_signals,)
-            else:  # "touched" method
-                future_lows = low_prices[future_idx]
-                # BUY (Put Spread) wins if price NEVER drops below strike.
-                # So the LOW of every future bar must be strictly greater than the strike.
-                buy_success = np.all(future_lows > strikes[:, None], axis=1)
-
-            buy_wins = np.count_nonzero(buy_success)
-            total_buy = len(valid_buy_pos)
-        else:
-            buy_wins = total_buy = 0
-    else:
-        buy_wins = total_buy = 0
-
-    # ============ SELL SIGNALS ============
-    if len(sell_positions) > 0:
-        valid_sell_mask = sell_positions + 1 + lookahead <= n_rows
-        valid_sell_pos = sell_positions[valid_sell_mask]
-
-        if len(valid_sell_pos) > 0:
-            entry_prices = close_prices[valid_sell_pos]
-            strikes = entry_prices * _args.call_strike_pct
-
-            future_idx = valid_sell_pos[:, None] + np.arange(1, lookahead + 1)
-
-            if method == "final_close":
-                future_closes = close_prices[future_idx]
-                sell_success = future_closes[:, -1] < strikes
-            else:  # "touched" method
-                future_highs = high_prices[future_idx]
-                # SELL (Call Spread) wins if price NEVER spikes above strike.
-                # So the HIGH of every future bar must be strictly less than the strike.
-                sell_success = np.all(future_highs < strikes[:, None], axis=1)
-
-            sell_wins = np.count_nonzero(sell_success)
-            total_sell = len(valid_sell_pos)
-        else:
-            sell_wins = total_sell = 0
-    else:
-        sell_wins = total_sell = 0
+    lo, hi = (0, len(df)) if pos_range is None else pos_range
+    buy_wins, sell_wins, total_buy, total_sell = _win_rate_kernel(
+        buy_positions, sell_positions, close_prices, high_prices, low_prices, atr_prices,
+        _args.lookahead_bars, _args.put_strike_atr, _args.call_strike_atr,
+        _args.method == 'touched', lo, hi)
 
     # Calculate win rates
     buy_wr = buy_wins / total_buy if total_buy > 0 else 0.0
@@ -585,13 +654,18 @@ def calculate_win_rates(df, _args, close_col, high_col, low_col):
     method = _args.method
     n_rows = len(df)
     idx_to_pos = {idx: i for i, idx in enumerate(df.index)}
+    atr_col = ('ATR_14', _args.ticker)
+    if atr_col not in df.columns or df[atr_col].isna().all():
+        df[atr_col] = compute_atr14(df, high_col, low_col, close_col)
+    atr_prices = df[atr_col].to_numpy()
 
     for idx in buy_indices:
         pos = idx_to_pos[idx]
         if pos + 1 + lookahead > n_rows: continue
+        if np.isnan(atr_prices[pos]): continue
         total_buy += 1
         price = df[close_col].iloc[pos]
-        strike = price * _args.put_strike_pct
+        strike = price - _args.put_strike_atr * atr_prices[pos]
         future_df = df.iloc[pos + 1: pos + 1 + lookahead]
         # BUY (Put Spread) wins if price NEVER drops below strike.
         success = future_df[close_col].iloc[-1] > strike if method == "final_close" else (future_df[low_col].min() > strike)
@@ -600,9 +674,10 @@ def calculate_win_rates(df, _args, close_col, high_col, low_col):
     for idx in sell_indices:
         pos = idx_to_pos[idx]
         if pos + 1 + lookahead > n_rows: continue
+        if np.isnan(atr_prices[pos]): continue
         total_sell += 1
         price = df[close_col].iloc[pos]
-        strike = price * _args.call_strike_pct
+        strike = price + _args.call_strike_atr * atr_prices[pos]
         future_df = df.iloc[pos + 1: pos + 1 + lookahead]
         # SELL (Call Spread) wins if price NEVER spikes above strike.
         success = future_df[close_col].iloc[-1] < strike if method == "final_close" else (future_df[high_col].max() < strike)
@@ -633,6 +708,10 @@ def calculate_yearly_win_rates_vectorized(df, args, close_col, high_col, low_col
     close_prices = df[close_col].to_numpy()
     high_prices = df[high_col].to_numpy()
     low_prices = df[low_col].to_numpy()
+    atr_col = ('ATR_14', args.ticker)
+    if atr_col not in df.columns or df[atr_col].isna().all():
+        df[atr_col] = compute_atr14(df, high_col, low_col, close_col)
+    atr_prices = df[atr_col].to_numpy()
     years = df['_Year'].to_numpy()
     n_rows = len(df)
     lookahead = args.lookahead_bars
@@ -650,12 +729,12 @@ def calculate_yearly_win_rates_vectorized(df, args, close_col, high_col, low_col
 
         # Vectorized BUY evaluation
         if len(buy_positions) > 0:
-            valid_mask = buy_positions + 1 + lookahead <= n_rows
+            valid_mask = (buy_positions + 1 + lookahead <= n_rows) & ~np.isnan(atr_prices[buy_positions])
             valid_pos = buy_positions[valid_mask]
 
             if len(valid_pos) > 0:
                 entry_prices = close_prices[valid_pos]
-                strikes = entry_prices * args.put_strike_pct
+                strikes = entry_prices - args.put_strike_atr * atr_prices[valid_pos]
                 future_idx = valid_pos[:, None] + np.arange(1, lookahead + 1)
 
                 if method == "final_close":
@@ -675,12 +754,12 @@ def calculate_yearly_win_rates_vectorized(df, args, close_col, high_col, low_col
 
         # Vectorized SELL evaluation
         if len(sell_positions) > 0:
-            valid_mask = sell_positions + 1 + lookahead <= n_rows
+            valid_mask = (sell_positions + 1 + lookahead <= n_rows) & ~np.isnan(atr_prices[sell_positions])
             valid_pos = sell_positions[valid_mask]
 
             if len(valid_pos) > 0:
                 entry_prices = close_prices[valid_pos]
-                strikes = entry_prices * args.call_strike_pct
+                strikes = entry_prices + args.call_strike_atr * atr_prices[valid_pos]
                 future_idx = valid_pos[:, None] + np.arange(1, lookahead + 1)
 
                 if method == "final_close":
@@ -730,6 +809,10 @@ def calculate_yearly_win_rates(df, args, close_col, high_col, low_col):
     method = args.method
     idx_to_pos = {idx: i for i, idx in enumerate(df.index)}
     n_rows = len(df)
+    atr_col = ('ATR_14', args.ticker)
+    if atr_col not in df.columns or df[atr_col].isna().all():
+        df[atr_col] = compute_atr14(df, high_col, low_col, close_col)
+    atr_prices = df[atr_col].to_numpy()
 
     for year in sorted(df['_Year'].dropna().unique()):
         year_mask = df['_Year'] == year
@@ -741,9 +824,10 @@ def calculate_yearly_win_rates(df, args, close_col, high_col, low_col):
         for idx in buy_indices:
             pos = idx_to_pos[idx]
             if pos + 1 + lookahead > n_rows: continue
+            if np.isnan(atr_prices[pos]): continue
             total_buy += 1
             price = df[close_col].iloc[pos]
-            strike = price * args.put_strike_pct
+            strike = price - args.put_strike_atr * atr_prices[pos]
             future_df = df.iloc[pos + 1: pos + 1 + lookahead]
             # BUY (Put Spread)
             success = future_df[close_col].iloc[-1] > strike if method == "final_close" else (future_df[low_col].min() > strike)
@@ -752,9 +836,10 @@ def calculate_yearly_win_rates(df, args, close_col, high_col, low_col):
         for idx in sell_indices:
             pos = idx_to_pos[idx]
             if pos + 1 + lookahead > n_rows: continue
+            if np.isnan(atr_prices[pos]): continue
             total_sell += 1
             price = df[close_col].iloc[pos]
-            strike = price * args.call_strike_pct
+            strike = price + args.call_strike_atr * atr_prices[pos]
             future_df = df.iloc[pos + 1: pos + 1 + lookahead]
             # SELL (Call Spread)
             success = future_df[close_col].iloc[-1] < strike if method == "final_close" else (future_df[high_col].max() < strike)
@@ -833,6 +918,10 @@ def get_signal_outcomes(df, args, close_col, high_col, low_col, buy_sig_col, sel
     close_prices = df[close_col].to_numpy()
     high_prices = df[high_col].to_numpy()
     low_prices = df[low_col].to_numpy()
+    atr_col = ('ATR_14', args.ticker)
+    if atr_col not in df.columns or df[atr_col].isna().all():
+        df[atr_col] = compute_atr14(df, high_col, low_col, close_col)
+    atr_prices = df[atr_col].to_numpy()
     n_rows = len(df)
     lookahead = args.lookahead_bars
     method = args.method
@@ -841,11 +930,11 @@ def get_signal_outcomes(df, args, close_col, high_col, low_col, buy_sig_col, sel
     buy_losses_arr = np.zeros(n_rows, dtype=bool)
 
     if lookahead > 0 and len(buy_positions) > 0:
-        valid_buy_mask = buy_positions + 1 + lookahead <= n_rows
+        valid_buy_mask = (buy_positions + 1 + lookahead <= n_rows) & ~np.isnan(atr_prices[buy_positions])
         valid_buy_pos = buy_positions[valid_buy_mask]
         if len(valid_buy_pos) > 0:
             entry_prices = close_prices[valid_buy_pos]
-            strikes = entry_prices * args.put_strike_pct
+            strikes = entry_prices - args.put_strike_atr * atr_prices[valid_buy_pos]
             future_idx = valid_buy_pos[:, None] + np.arange(1, lookahead + 1)
             if method == "final_close":
                 future_closes = close_prices[future_idx]
@@ -860,11 +949,11 @@ def get_signal_outcomes(df, args, close_col, high_col, low_col, buy_sig_col, sel
     sell_losses_arr = np.zeros(n_rows, dtype=bool)
 
     if lookahead > 0 and len(sell_positions) > 0:
-        valid_sell_mask = sell_positions + 1 + lookahead <= n_rows
+        valid_sell_mask = (sell_positions + 1 + lookahead <= n_rows) & ~np.isnan(atr_prices[sell_positions])
         valid_sell_pos = sell_positions[valid_sell_mask]
         if len(valid_sell_pos) > 0:
             entry_prices = close_prices[valid_sell_pos]
-            strikes = entry_prices * args.call_strike_pct
+            strikes = entry_prices + args.call_strike_atr * atr_prices[valid_sell_pos]
             future_idx = valid_sell_pos[:, None] + np.arange(1, lookahead + 1)
             if method == "final_close":
                 future_closes = close_prices[future_idx]
@@ -1061,10 +1150,10 @@ def generate_model_name(args, params, score):
         arg_parts.append(f"la{args.lookahead_bars}")
     if hasattr(args, 'method'):
         arg_parts.append(f"mt{args.method}")
-    if hasattr(args, 'put_strike_pct'):
-        arg_parts.append(f"put{args.put_strike_pct:.6f}")
-    if hasattr(args, 'call_strike_pct'):
-        arg_parts.append(f"call{args.call_strike_pct:.6f}")
+    if hasattr(args, 'put_strike_atr'):
+        arg_parts.append(f"put{args.put_strike_atr:g}atr")
+    if hasattr(args, 'call_strike_atr'):
+        arg_parts.append(f"call{args.call_strike_atr:g}atr")
     if hasattr(args, 'train_ratio') and args.train_ratio < 1.0:
         arg_parts.append(f"train_ratio-{args.train_ratio:.2f}")
     score = 0. if score is None else score
@@ -1109,8 +1198,8 @@ def save_model(params, score, command_line, args, validation_score, train_val_sp
             'optimize_target': args.optimize_target,
             'lookahead_bars': args.lookahead_bars,
             'method': args.method,
-            'put_strike_pct': args.put_strike_pct,
-            'call_strike_pct': args.call_strike_pct,
+            'put_strike_atr': args.put_strike_atr,
+            'call_strike_atr': args.call_strike_atr,
             'min_signal_density': args.min_signal_density,
             'train_ratio': getattr(args, 'train_ratio', 1.0),
         },
@@ -1209,20 +1298,17 @@ def run_strategy_on_latest(df_base, params, _args, close_col, high_col, low_col,
     if params.get('use_vwap_sell', 1): sell_cols.append(vwap_sell_col)
 
     # Aggregate signals based on minimum confluence required to narrow down quantity
-    if len(buy_cols) > 0:
-        df[('Signal_Buy', _args.ticker)] = df[buy_cols].fillna(False).sum(axis=1) >= min_buy_confluence
-    else:
-        df[('Signal_Buy', _args.ticker)] = False
-
-    if len(sell_cols) > 0:
-        df[('Signal_Sell', _args.ticker)] = df[sell_cols].fillna(False).sum(axis=1) >= min_sell_confluence
-    else:
-        df[('Signal_Sell', _args.ticker)] = False
+    df[('Signal_Buy', _args.ticker)] = _aggregate_confluence(df, buy_cols, min_buy_confluence)
+    df[('Signal_Sell', _args.ticker)] = _aggregate_confluence(df, sell_cols, min_sell_confluence)
 
     cooldown_bars = getattr(_args, 'cooldown_bars', 0)  # Backward comptability
     if cooldown_bars > 0:
         df[('Signal_Buy', _args.ticker)] = apply_cooldown(df[('Signal_Buy', _args.ticker)].to_numpy(), cooldown_bars)
         df[('Signal_Sell', _args.ticker)] = apply_cooldown(df[('Signal_Sell', _args.ticker)].to_numpy(), cooldown_bars)
+
+    # ATR-14 of the latest completed bar (used to compute the recommended strikes)
+    atr_col = ('ATR_14', _args.ticker)
+    df[atr_col] = compute_atr14(df, high_col, low_col, close_col)
 
     # Get latest signal
     latest_idx = df.index[-1]
@@ -1235,6 +1321,7 @@ def run_strategy_on_latest(df_base, params, _args, close_col, high_col, low_col,
         'timestamp': latest_idx,
         'close': latest_close,
         'rsi': latest_rsi,
+        'atr14': float(df[atr_col].iloc[-1]),
         'buy_signal': bool(latest_buy),
         'sell_signal': bool(latest_sell),
         'individual_signals': {
@@ -1262,7 +1349,7 @@ def run_strategy_on_latest(df_base, params, _args, close_col, high_col, low_col,
     }
 
 
-def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, low_col, volume_col, open_col):
+def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, low_col, volume_col, open_col, _args):
     """
     Real-time mode: load model from path and test latest datapoint for signals.
     """
@@ -1273,8 +1360,11 @@ def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, l
     # Load the model
     if verbose: print(f"🔍 Loading model from: {model_path}")
     model_data = load_model(model_path)
-    put_strike_pct = model_data['args']['put_strike_pct']
-    call_strike_pct = model_data['args']['call_strike_pct']
+    if 'put_strike_atr' not in model_data['args'] or 'call_strike_atr' not in model_data['args']:
+        print(f"❌ Legacy model with fixed-percentage strikes: {model_path}. Re-optimize with --put-strike-atr / --call-strike-atr.")
+        return None
+    put_strike_atr = model_data['args']['put_strike_atr']
+    call_strike_atr = model_data['args']['call_strike_atr']
     lookahead = model_data['args']['lookahead_bars']
     method = model_data['args']['method']
     optimize_target = model_data['args']['optimize_target']
@@ -1286,7 +1376,8 @@ def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, l
     _cooldown_bars = params["cooldown_bars"] if "cooldown_bars" in params else 0
     _dataset_id = model_data['args']['dataset_id']
     _ticker = model_data['args']['ticker']
-    df_base = factory_load_data(_dataset_id=_dataset_id, _ticker=_ticker, _args={"clip_n": clip_n, "reduce_n": reduce_n})
+    df_base = factory_load_data(_dataset_id=_dataset_id, _ticker=_ticker, _args={"clip_n": clip_n, "reduce_n": reduce_n, "realtime": True})
+    preallocate_indicator_columns(df_base, _ticker)
     if verbose: print(f"📂 Dataset ranging from {df_base.index[0].strftime('%Y-%m-%d')} to {df_base.index[-1].strftime('%Y-%m-%d')}")
     command_line = model_data["command_line"] if "command_line" in model_data else ""
     train_ratio = model_data['train_val_split']['train_ratio']
@@ -1311,10 +1402,10 @@ def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, l
         import copy
 
         # Create an args object that exactly matches the configuration used during training
-        eval_args = copy.copy(args)
+        eval_args = copy.copy(_args)
         for k, v in model_data['args'].items():
             setattr(eval_args, k, v)
-        eval_args.sanity_check = getattr(args, 'sanity_check', False)
+        eval_args.sanity_check = getattr(_args, 'sanity_check', False)
 
         # Split df_base using the original train_bars to maintain the exact same training set
         # (If new data was appended to df_base, it will correctly fall into the validation set)
@@ -1345,7 +1436,7 @@ def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, l
             train_win_rate = combined_wr_train
             val_win_rate = combined_wr_val
 
-        if args.verbose:
+        if verbose:
             print(f"📈 Recomputed Train Win Rate: {train_win_rate:.2%}")
             print(f"📈 Recomputed Test Win Rate : {val_win_rate:.2%}")
 
@@ -1364,15 +1455,15 @@ def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, l
     result['buy_signal_detected'] = buy_signal_detected
     result['sell_signal_detected'] = sell_signal_detected
     if buy_signal_detected:
-        if args.verbose:
+        if verbose:
             print(f"\n🎯 SIGNALS:")
-            print(f"   🟢 BUY SIGNAL DETECTED! | Put Threshold: {put_strike_pct:.2%} | @{lookahead} {_dataset_id}")
+            print(f"   🟢 BUY SIGNAL DETECTED! | Put Strike: {put_strike_atr:g}×ATR14 below entry | @{lookahead} {_dataset_id}")
     if sell_signal_detected:
-        if args.verbose:
+        if verbose:
             print(f"\n🎯 SIGNALS:")
-            print(f"   🔴 SELL SIGNAL DETECTED! | Call Threshold: {call_strike_pct:.2%} | @{lookahead} {_dataset_id}")
+            print(f"   🔴 SELL SIGNAL DETECTED! | Call Strike: {call_strike_atr:g}×ATR14 above entry | @{lookahead} {_dataset_id}")
     if not buy_signal_detected and not sell_signal_detected:
-        if args.verbose:
+        if verbose:
             print(f"   ⚪ No signal at this time")
 
     if verbose:
@@ -1393,27 +1484,32 @@ def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, l
     if buy_signal_detected or sell_signal_detected:
         entry_price = result['close']
         assert entry_price == current_price
+        latest_atr = result['atr14']
+        atr_ok = latest_atr is not None and not math.isnan(latest_atr)
+        if not atr_ok:
+            print(f"⚠️  ATR-14 unavailable on the latest bar (needs ≥14 candles); cannot compute strike prices.")
         if verbose:
             print(f"\n💡 RECOMMENDED OPTIONS TRADE:")
             print(f"{'─' * 60}")
-        if buy_signal_detected:
-            strike_price = entry_price * put_strike_pct
+            if atr_ok: print(f"   📏 ATR-14 (latest bar): {latest_atr:.2f}")
+        if buy_signal_detected and atr_ok:
+            strike_price = entry_price - put_strike_atr * latest_atr
             if verbose:
                 print(f"   📊 Strategy  : Put Credit Spread")
                 print(f"   📅 Entry Date: {entry_date}")
                 print(f"   💰 Entry Price: ${entry_price:.2f}")
-                print(f"   🎯 Short Put Strike: ${strike_price:.2f} ({put_strike_pct:.2%} of entry)")
+                print(f"   🎯 Short Put Strike: ${strike_price:.2f} ({put_strike_atr:g}×ATR14 below entry)")
                 print(f"   📅 Target/Expiration: ~{target_date} ({lookahead} bars)")
                 print(f"   ✅ Win Condition: Price stays ABOVE ${strike_price:.2f}")
                 print(f"   💡 Premium: Sell OTM put spread below current price")
             target_price = strike_price
-        if sell_signal_detected:
-            strike_price = entry_price * call_strike_pct
+        if sell_signal_detected and atr_ok:
+            strike_price = entry_price + call_strike_atr * latest_atr
             if verbose:
                 print(f"   📊 Strategy  : Call Credit Spread")
                 print(f"   📅 Entry Date: {entry_date}")
                 print(f"   💰 Entry Price: ${entry_price:.2f}")
-                print(f"   🎯 Short Call Strike: ${strike_price:.2f} ({call_strike_pct:.2%} of entry)")
+                print(f"   🎯 Short Call Strike: ${strike_price:.2f} ({call_strike_atr:g}×ATR14 above entry)")
                 print(f"   📅 Target/Expiration: ~{target_date} ({lookahead} bars)")
                 print(f"   ✅ Win Condition: Price stays BELOW ${strike_price:.2f}")
                 print(f"   💡 Premium: Sell OTM call spread above current price")
@@ -1437,8 +1533,8 @@ def real_time_mode(model_path, verbose, clip_n, reduce_n, close_col, high_col, l
     result['ticker'] = _ticker
     result['lookahead'] = lookahead
     result['method'] = method
-    result['put_strike_pct'] = put_strike_pct
-    result['call_strike_pct'] = call_strike_pct
+    result['put_strike_atr'] = put_strike_atr
+    result['call_strike_atr'] = call_strike_atr
     return result
 
 
@@ -1498,15 +1594,8 @@ def run_strategy_and_evaluate(df_base, _args, close_col, high_col, low_col, volu
     if use_vwap_sell: sell_cols.append(vwap_sell_col)
 
     # Aggregate signals based on minimum confluence required to narrow down quantity
-    if len(buy_cols) > 0:
-        df[('Signal_Buy', _args.ticker)] = df[buy_cols].fillna(False).sum(axis=1) >= min_buy_confluence
-    else:
-        df[('Signal_Buy', _args.ticker)] = False
-
-    if len(sell_cols) > 0:
-        df[('Signal_Sell', _args.ticker)] = df[sell_cols].fillna(False).sum(axis=1) >= min_sell_confluence
-    else:
-        df[('Signal_Sell', _args.ticker)] = False
+    df[('Signal_Buy', _args.ticker)] = _aggregate_confluence(df, buy_cols, min_buy_confluence)
+    df[('Signal_Sell', _args.ticker)] = _aggregate_confluence(df, sell_cols, min_sell_confluence)
 
     if cooldown_bars > 0:
         df[('Signal_Buy', _args.ticker)] = apply_cooldown(df[('Signal_Buy', _args.ticker)].to_numpy(), cooldown_bars)
@@ -1685,20 +1774,37 @@ def optuna_objective(trial, _args, df_base, close_col, high_col, low_col, volume
         sell_sig_col = ('Signal_Sell', _args.ticker)
 
         # Aggregate signals based on minimum confluence required to narrow down quantity
-        if len(buy_cols) > 0:
-            df[buy_sig_col] = df[buy_cols].fillna(False).sum(axis=1) >= min_buy_confluence
-        else:
-            df[buy_sig_col] = False
-
-        if len(sell_cols) > 0:
-            df[sell_sig_col] = df[sell_cols].fillna(False).sum(axis=1) >= min_sell_confluence
-        else:
-            df[sell_sig_col] = False
+        df[buy_sig_col] = _aggregate_confluence(df, buy_cols, min_buy_confluence)
+        df[sell_sig_col] = _aggregate_confluence(df, sell_cols, min_sell_confluence)
 
         cooldown_bars = getattr(_args, 'cooldown_bars', 0)
+        buy_sig_arr = df[buy_sig_col].to_numpy()
+        sell_sig_arr = df[sell_sig_col].to_numpy()
         if cooldown_bars > 0:
-            df[buy_sig_col] = apply_cooldown(df[buy_sig_col].to_numpy(), cooldown_bars)
-            df[sell_sig_col] = apply_cooldown(df[sell_sig_col].to_numpy(), cooldown_bars)
+            buy_sig_arr = apply_cooldown(buy_sig_arr, cooldown_bars)
+            sell_sig_arr = apply_cooldown(sell_sig_arr, cooldown_bars)
+            df[buy_sig_col] = buy_sig_arr
+            df[sell_sig_col] = sell_sig_arr
+
+        buy_positions = np.where(buy_sig_arr)[0]
+        sell_positions = np.where(sell_sig_arr)[0]
+
+        # Price/ATR arrays extracted once per trial; folds are evaluated on position ranges
+        close_prices = df[close_col].to_numpy()
+        high_prices = df[high_col].to_numpy()
+        low_prices = df[low_col].to_numpy()
+        atr_prices = compute_atr14(df, high_col, low_col, close_col).to_numpy()
+        lookahead = _args.lookahead_bars
+        touched = _args.method == 'touched'
+
+        # Overlap penalty is computed on the full signal set: identical for every fold, compute once
+        overlap_penalty = 0.0
+        if _args.optimize_target in ['buy_wr', 'combined_wr']:
+            overlap_penalty += calculate_overlap_penalty(buy_positions, lookahead)
+        if _args.optimize_target in ['sell_wr', 'combined_wr']:
+            overlap_penalty += calculate_overlap_penalty(sell_positions, lookahead)
+        if _args.optimize_target == 'combined_wr':
+            overlap_penalty /= 2.0  # Average the penalty
 
         # Initialize TimeSeriesSplit with 10 folds
         tscv = TimeSeriesSplit(n_splits=10)
@@ -1706,28 +1812,20 @@ def optuna_objective(trial, _args, df_base, close_col, high_col, low_col, volume
 
         # Evaluate score across all chronological passes
         for train_index, test_index in tscv.split(df):
-            # Temporarily mask signals outside the current test fold
-            orig_buy = df[buy_sig_col].to_numpy().copy()
-            orig_sell = df[sell_sig_col].to_numpy().copy()
+            lo, hi = int(test_index[0]), int(test_index[-1]) + 1
 
-            mask = np.zeros(len(df), dtype=bool)
-            mask[test_index] = True
+            # Win rates for the signals occurring in the test fold (numba kernel, no df mutation)
+            if lookahead > 0:
+                buy_wins, sell_wins, total_buy, total_sell = _win_rate_kernel(
+                    buy_positions, sell_positions, close_prices, high_prices, low_prices, atr_prices,
+                    lookahead, _args.put_strike_atr, _args.call_strike_atr, touched, lo, hi)
+            else:
+                buy_wins = sell_wins = total_buy = total_sell = 0
 
-            df.loc[~mask, buy_sig_col] = False
-            df.loc[~mask, sell_sig_col] = False
-
-            # Calculate win rates only for the signals occurring in the test fold
-            buy_wr, sell_wr, combined_wr, buy_wins, sell_wins, total_buy, total_sell = \
-                calculate_win_rates_vectorized(df=df, _args=_args, close_col=close_col, high_col=high_col, low_col=low_col)
-
-            # Calculate densities based on the masked signals (only those in the test fold)
-            total_bars = len(test_index)
-            buy_density = int(df[buy_sig_col].sum()) / total_bars if total_bars > 0 else 0
-            sell_density = int(df[sell_sig_col].sum()) / total_bars if total_bars > 0 else 0
-
-            # Restore original signals for the next fold iteration
-            df[buy_sig_col] = orig_buy
-            df[sell_sig_col] = orig_sell
+            # Calculate densities based on the signals in the test fold
+            total_bars = hi - lo
+            buy_density = int(np.count_nonzero(buy_sig_arr[lo:hi])) / total_bars if total_bars > 0 else 0
+            sell_density = int(np.count_nonzero(sell_sig_arr[lo:hi])) / total_bars if total_bars > 0 else 0
 
             # 🎯 MODIFIED OBJECTIVE: Use Smoothed Win Rate + High-Density Penalty
             # Wilson Score heavily penalizes small sample sizes, which inadvertently forces
@@ -1763,18 +1861,6 @@ def optuna_objective(trial, _args, df_base, close_col, high_col, low_col, volume
             density_penalty_val = smooth_max_diff ** 0.25
             target = raw_target - density_penalty_val
 
-            # Penalize overlapping signals (clustering during anomalies)
-            overlap_penalty = 0.0
-            if _args.optimize_target in ['buy_wr', 'combined_wr']:
-                buy_indices = np.where(df[buy_sig_col].to_numpy())[0]
-                overlap_penalty += calculate_overlap_penalty(buy_indices, _args.lookahead_bars)
-            if _args.optimize_target in ['sell_wr', 'combined_wr']:
-                sell_indices = np.where(df[sell_sig_col].to_numpy())[0]
-                overlap_penalty += calculate_overlap_penalty(sell_indices, _args.lookahead_bars)
-
-            if _args.optimize_target == 'combined_wr':
-                overlap_penalty /= 2.0  # Average the penalty
-
             # Reduce the target score based on the overlap ratio.
             # If 50% of signals overlap, the score is halved.
             target = target * (1.0 - overlap_penalty)
@@ -1786,7 +1872,7 @@ def optuna_objective(trial, _args, df_base, close_col, high_col, low_col, volume
         std_score = np.std(fold_scores)
 
         # Alpha controls how much we punish inconsistency across different time periods
-        alpha = 0.125
+        alpha = getattr(_args, 'alpha', 1.0)
         final_score = mean_score - (alpha * std_score)
 
         return final_score
@@ -1812,8 +1898,8 @@ def setup_argparse() -> argparse.ArgumentParser:
     strat_group.add_argument('--cooldown-bars', type=int, default=0, dest='cooldown_bars', help='Minimum number of bars to wait between signals (cooldown period)')
     strat_group.add_argument('--method', type=str, default='final_close', choices=['touched', 'final_close'], help='Strike evaluation method')
     strat_group.add_argument('--min-signal-density', type=float, default=0.01, help='Min signal frequency threshold')
-    strat_group.add_argument('--put-strike-pct', type=float, default=0.9999, help='Base put strike multiplier')
-    strat_group.add_argument('--call-strike-pct', type=float, default=1.0001, help='Base call strike multiplier')
+    strat_group.add_argument('--put-strike-atr', type=float, default=1.0, help='Put strike = entry_price - mult * ATR14 (Wilder ATR-14 of the dataset candles at the signal bar)')
+    strat_group.add_argument('--call-strike-atr', type=float, default=1.0, help='Call strike = entry_price + mult * ATR14 (Wilder ATR-14 of the dataset candles at the signal bar)')
     strat_group.add_argument('--wr-weight', type=float, default=0.9, help='Weight for Win-Rate')
     strat_group.add_argument('--td-weight', type=float, default=0.1, help='Weight for Trade-Density')
     strat_group.add_argument('--buy-confluence-range', type=int, nargs=2, default=[2, 3], metavar=('MIN', 'MAX'), help='Min and max range for buy confluence optimization (default: 2 3)')
@@ -1825,9 +1911,10 @@ def setup_argparse() -> argparse.ArgumentParser:
                            help='Metric to maximize during optimization')
     opt_group.add_argument('--n-trials', type=int, default=9999, help='Optuna trials per run')
     opt_group.add_argument('--timeout', type=int, default=3600, help='Max runtime (seconds)')
+    opt_group.add_argument('--alpha', type=float, default=1.0, help='Consistency penalty weight in the Optuna objective: score = mean(fold_scores) - alpha * std(fold_scores)')
     opt_group.add_argument('--output-dir', type=str, default='models', help='Output directory')
     opt_group.add_argument('--optuna-db', type=str, default=None, help='Database URL for Optuna persistence (e.g., sqlite:///optuna.db or postgresql://user:pass@host/db)')
-    opt_group.add_argument('--train-ratio', type=float, default=0.8,
+    opt_group.add_argument('--train-ratio', type=float, default=0.95,
                            help='Ratio of data to use for training (rest for validation). Use 1.0 to disable split.')
 
     flag_group = parser.add_argument_group('Execution Flags')
@@ -1878,6 +1965,7 @@ def print_startup_banner(args):
     if hasattr(args, 'train_ratio') and args.optimize and args.train_ratio < 1.0:
         train_info = f" | Train/Val: {args.train_ratio * 100:.0f}%/{(1 - args.train_ratio) * 100:.0f}%"
 
+    strike_info = f"Put {args.put_strike_atr:g}×ATR14 | Call {args.call_strike_atr:g}×ATR14{train_info}"
     banner = f"""
 ╔{'═' * 78}╗
 ║  🎯 STRATEGY OPTIMIZER & REAL-TIME MONITOR  {' ' * 33}║
@@ -1892,7 +1980,7 @@ def print_startup_banner(args):
 ║  🔹 Method       : {args.method:<58}║
 ║  🔹 Target       : {args.optimize_target:<58}║
 ║  🔹 Min Density  : {args.min_signal_density:<58}║
-║  🔹 Strike Pct   : Put {args.put_strike_pct:.2%} | Call {args.call_strike_pct:.2%}{' ' * 1}{train_info if train_info else ' ' * 78}{' ' * 11}║
+║  🔹 Strike ATR   : {strike_info:<58}║
 ╚{'═' * 78}╝
 """
     print(banner)
@@ -1922,6 +2010,7 @@ def entry(args):
 
     if not args.real_time:
         df_base = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"clip_n": args.clip_n, "reduce_n": args.reduce_n})
+        preallocate_indicator_columns(df_base, args.ticker)
         if args.verbose: print(f"📂 Dataset ranging from {df_base.index[0].strftime('%Y-%m-%d')} to {df_base.index[-1].strftime('%Y-%m-%d')}")
         if args.verbose:
             print(f"\n✨ Loaded {args.ticker} | Dataset: {args.dataset_id} | Bars: {len(df_base)}")
@@ -1930,7 +2019,7 @@ def entry(args):
             elif args.optimize:
                 print(f"🔹 Mode: OPTIMIZATION → Target: {args.optimize_target} | Trials: {args.n_trials}")
                 if hasattr(args, 'train_ratio') and args.train_ratio < 1.0:
-                    print(f"🔹 Train/Val Split: {args.train_ratio * 100:.1f}% / {(1 - args.train_ratio) * 100:.1f}%")
+                    print(f"🔹 Train/Test Split: {args.train_ratio * 100:.1f}% / {(1 - args.train_ratio) * 100:.1f}%")
             elif args.model_path:
                 print(f"🔹 Mode: EVALUATION → Model: {os.path.basename(args.model_path)}")
             else:
@@ -1940,8 +2029,8 @@ def entry(args):
     # 🔹 Handle real-time mode first
     if args.real_time:
         return real_time_mode(model_path=args.model_path, verbose=args.verbose, clip_n=args.clip_n, reduce_n=args.reduce_n,
-                              close_col=close_col, high_col=high_col, low_col=low_col, volume_col=volume_col, open_col=open_col)
-    assert args.put_strike_pct > 0.89 and args.call_strike_pct < 1.11, f"Just to make sure one does not use 0.05 instead 0.95 , for example."
+                              close_col=close_col, high_col=high_col, low_col=low_col, volume_col=volume_col, open_col=open_col, _args=args)
+    assert args.put_strike_atr > 0 and args.call_strike_atr > 0, "ATR multipliers must be > 0: put strike = entry_price - mult×ATR14, call strike = entry_price + mult×ATR14."
     if args.verbose: print_startup_banner(args)
 
     # Default params (used if not optimizing)
@@ -1949,12 +2038,11 @@ def entry(args):
         'rsi_length': 14, 'rsi_signal_len': 10, 'sma_len': 50, 'fib_lookback': 50, 'div_window': 5,
         'rsi_midline': 50, 'rsi_oversold': 30, 'rsi_overbought': 70,
         'min_buy_confluence': args.buy_confluence_range[0], 'min_sell_confluence': args.sell_confluence_range[0],
-        'max_buy_confluence': args.buy_confluence_range[1], 'max_sell_confluence': args.sell_confluence_range[1],
         'macd_fast': 12, 'macd_slow': 26, 'macd_signal': 9,
         'bb_length': 20, 'bb_std': 2.0,
         'vol_sma_length': 20, 'vol_multiplier': 2.0,
         'stoch_k_period': 14, 'stoch_d_period': 3, 'stoch_smooth_k_period': 1, 'stoch_oversold': 20, 'stoch_overbought': 80,
-        'vwap_window': 50, 'cooldown_bar': args.cooldown_bars,
+        'vwap_window': 50, 'cooldown_bars': args.cooldown_bars,
         # 0/1 triggers for strategy inclusion (read from argparse, default to 1)
         'use_pullback_buy': 1 if getattr(args, 'use_pullback_buy', False) else 0,
         'use_ema_cross_buy': 1 if getattr(args, 'use_ema_cross_buy', False) else 0,
@@ -2008,7 +2096,7 @@ def entry(args):
             if args.verbose: print(f"⚠️  Validation split too small ({len(df_base) - split_idx} < {min_bars}), using full dataset")
         else:
             df_train = df_base.iloc[:split_idx].copy()
-            df_val = df_base.iloc[split_idx:].copy()
+            df_val = df_base.iloc[split_idx:].copy()  # Note: consider Val as Test
             train_val_split_info = {
                 'train_ratio': args.train_ratio,
                 'train_bars': len(df_train),
@@ -2018,9 +2106,9 @@ def entry(args):
             }
             if args.verbose:
                 print(f"📊 Data Split: Train={len(df_train)} bars ({args.train_ratio * 100:.1f}%), "
-                      f"Val={len(df_val)} bars ({(1 - args.train_ratio) * 100:.1f}%)     Note: consider Val as Test")
+                      f"Test={len(df_val)} bars ({(1 - args.train_ratio) * 100:.1f}%)")
                 print(f"   📅 Train: {train_val_split_info['train_range'][0]} → {train_val_split_info['train_range'][1]}")
-                print(f"   📅 Val:   {train_val_split_info['val_range'][0]} → {train_val_split_info['val_range'][1]}")
+                print(f"   📅 Test:  {train_val_split_info['val_range'][0]} → {train_val_split_info['val_range'][1]}")
 
     if args.optimize:
         # ==============================================================================
@@ -2064,7 +2152,7 @@ def entry(args):
             print(f"\n🔍 Initializing Optuna study: {study_name}")
             print(f"   📂 Storage: {db_path_display}")
         if df_val is not None:
-            if args.verbose: print(f"   🔄 Optimizing on TRAINING set only (validation held out)")
+            if args.verbose: print(f"   🔄 Optimizing on TRAINING set only (test held out)")
 
         n_startup_trials = max(99, min(10000, int(0.001 * args.n_trials)))
         if args.verbose: print(f"Starting Optuna optimization with TimeSeriesSplit and {n_startup_trials} random trials...")
@@ -2208,11 +2296,11 @@ def entry(args):
         if args.optimize_target in ['buy_wr', 'combined_wr']:
             print(f"🟢 Buy Signals: {int(df_final[('Signal_Buy', args.ticker)].sum())} (Density: {buy_density:.4f}) | Evaluated: {eval_buy} | Wins: {buy_wins} | Win Rate: {buy_wr:.2%}\n"
                   f"\t Consider: Put Credit Spread\n"
-                  f"\t Short Put Strike ≈ $latest_close * {args.put_strike_pct:.6f}")
+                  f"\t Short Put Strike ≈ $latest_close - {args.put_strike_atr:g} × ATR14")
         if args.optimize_target in ['sell_wr', 'combined_wr']:
             print(f"🔴 Sell Signals: {int(df_final[('Signal_Sell', args.ticker)].sum())} (Density: {sell_density:.4f}) | Evaluated: {eval_sell} | Wins: {sell_wins} | Win Rate: {sell_wr:.2%}\n"
                   f"\t Consider: Call Credit Spread\n"
-                  f"\t Short Call Strike ≈ $latest_close * {args.call_strike_pct:.6f}")
+                  f"\t Short Call Strike ≈ $latest_close + {args.call_strike_atr:g} × ATR14")
         if args.optimize_target in ['combined_wr']:
             print(f"🎯 Combined Win Rate: {combined_wr:.2%} ({buy_wins + sell_wins}/{eval_buy + eval_sell})")
         if args.optimize_target in ['buy_wr', 'combined_wr']:
