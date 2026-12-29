@@ -61,6 +61,8 @@ def parse_args(argv=None):
                         help="Bornes du multiplicateur Supertrend.")
     parser.add_argument("--min-trend-bars", type=int, default=None,
                         help="min_trend_bars du modèle strictement supérieur à cette valeur.")
+    parser.add_argument("--include-all", action="store_true",
+                        help="Inclure tous les fichiers")
 
     # --- Filtres sur le résultat realtime ---
     parser.add_argument("--side", type=str, default="any",
@@ -209,6 +211,10 @@ def process_file(a_file, args):
         file_path = os.path.join(args.rdir, a_file)
         params, _args, _command_line, model = load_model(file_path)
 
+        start_dt = datetime.fromisoformat(model["test_start"])
+        end_dt = datetime.fromisoformat(model["test_end"])
+        nb_jours = calcul_jours_trading(start_dt, end_dt)
+
         st_multiplier = model["st_multiplier"]
         min_trend_bars = model["min_trend_bars"]
         test_density = model["test_stats"]["density"]
@@ -216,6 +222,14 @@ def process_file(a_file, args):
         train_winrate = model["train_stats"]["win_rate"]
         assert 0<= test_winrate <=1 and 0<= train_winrate <=1
         wr_drop = train_winrate - test_winrate
+
+        log_msg = (
+            f"{start_dt.strftime('%Y%m%d')}/{end_dt.strftime('%Y%m%d')} ({nb_jours} jours) | "
+            f"TWR: {test_winrate:.2%} ({wr_drop:.2%}), "
+            f"N/D: {model['test_stats']['n_trades']}/{test_density:.2%} ({a_file})"
+        )
+
+        if getattr(args, "include_all", False): return file_path, log_msg
 
         if not _in_range(int(params["dte"]), args.dte):
             return None
@@ -233,15 +247,6 @@ def process_file(a_file, args):
         if args.max_wr_drop is not None and wr_drop > args.max_wr_drop:
             return None
 
-        start_dt = datetime.fromisoformat(model["test_start"])
-        end_dt = datetime.fromisoformat(model["test_end"])
-        nb_jours = calcul_jours_trading(start_dt, end_dt)
-
-        log_msg = (
-            f"{start_dt.strftime('%Y%m%d')}/{end_dt.strftime('%Y%m%d')} ({nb_jours} jours) | "
-            f"TWR: {test_winrate:.2%} ({wr_drop:.2%}), "
-            f"N/D: {model['test_stats']['n_trades']}/{test_density:.2%} ({a_file})"
-        )
         return file_path, log_msg
     except Exception as exc:
         if args.verbose:
@@ -265,6 +270,7 @@ def run_realtime_model(file_path, prefetched_df, wanted_side=None, wanted_action
         )
         if not results_of_realtime:
             return None
+        # print(f"{results_of_realtime['trend']}::{results_of_realtime['trend_bars']}")
 
         action = results_of_realtime.get("action")
         side = results_of_realtime.get("side")
