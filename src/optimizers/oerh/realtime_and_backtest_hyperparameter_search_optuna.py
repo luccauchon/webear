@@ -1381,6 +1381,7 @@ def setup_argparse() -> argparse.ArgumentParser:
     data_grp.add_argument('--validate-jit', action='store_true', default=False,
                           help='Run JIT consistency sanity check at startup (default: disabled)')
     data_grp.add_argument("--clip-n", type=int, default=0, help="Number of most recent bars to clip from the dataset.")
+    data_grp.add_argument("--rclip-n", type=int, default=0, help="Number of most oldest bars to clip from the dataset.")
     data_grp.add_argument('--output-dir', type=str, default='models', help='Output directory')
 
     algo_grp = parser.add_argument_group("Algorithm Parameters")
@@ -1476,7 +1477,7 @@ def entry(args):
 
     # ✅ BATCH MODE: Original behavior with optional train/val split
     np.random.seed(args.seed)
-    df = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"clip_n": args.clip_n})
+    df = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"clip_n": args.clip_n, "rclip_n": getattr(args, "rclip_n", 0)})
     # 🔥 Flatten MultiIndex columns to prevent KeyError during signal generation/evaluation
     assert isinstance(df.columns, pd.MultiIndex)
     df.columns = ['_'.join(str(c) for c in col).strip('_') for col in df.columns]

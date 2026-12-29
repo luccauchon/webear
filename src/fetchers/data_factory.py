@@ -159,7 +159,8 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
            Le DataFrame Pandas transformé et trié chronologiquement.
     """
     _reduce_n = _args.get("reduce_n", 0)
-    _clip_n = _args.get("clip_n", 0)
+    _clip_n   = _args.get("clip_n", 0)
+    _rclip_n  = _args.get("rclip_n", 0)
     _clip_n_before = _args.get("clip_n_before", 0)
     if _clip_n > 0: assert 0 == _clip_n_before
     if _clip_n_before > 0: assert 0 == _clip_n
@@ -231,6 +232,7 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
             if _get_vix:
                 df_vix = the_vix.sort_index().copy()
             assert _clip_n_before == 0
+            assert _rclip_n == 0
             if _dataset_id.startswith("extraday"):
                 assert _ticker in ["^GSPC"]
                 _n_days = get_dataset_timeframe(_dataset_id=f"extraday-{_meta_info}")
@@ -276,12 +278,12 @@ def factory_load_data(_dataset_id, _ticker, _args={}):
                 _master_data_cache = pickle.load(f)
             assert _master_data_cache is not None
             df_main = _master_data_cache[_ticker].sort_index().copy()
-            if _clip_n_before > 0:
-                df_main = df_main.iloc[:-_clip_n_before].copy()
+            if _clip_n_before > 0: df_main = df_main.iloc[:-_clip_n_before].copy()
+            if _rclip_n > 0: df_main = df_main.iloc[_rclip_n:].copy()
             if _get_vix:
                 df_vix = _master_data_cache["^VIX"].sort_index().copy()
-                if _clip_n_before > 0:
-                    df_vix = df_vix.iloc[:-_clip_n_before].copy()
+                if _clip_n_before > 0: df_vix = df_vix.iloc[:-_clip_n_before].copy()
+                if _rclip_n > 0: df_vix = df_vix.iloc[_rclip_n:].copy()
             if _dataset_id.startswith("extraday"):
                 assert _ticker in ["^GSPC"]
                 _n_days = get_dataset_timeframe(_dataset_id=f"extraday-{_meta_info}")
