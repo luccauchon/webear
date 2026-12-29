@@ -78,6 +78,7 @@ for etGtOpen in "${listeEtGtOpen[@]}"; do
   for st2 in "${listeSt2[@]}"; do
     for seuil in "${listeSeuil[@]}"; do
       if "$PYTHON" "$scriptPython1" \
+        --round-strike false \
         --n-split 0.85 \
         --n-splits-tscv 6 \
         --target-definition last_morning_close_as_level \
