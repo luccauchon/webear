@@ -456,13 +456,13 @@ def entry(argv=None):
     # --- AFFICHAGE FINAL (trié pour un résultat déterministe) ---
     collected_actions.sort(key=lambda item: item[1])
     for results_of_realtime, file_path in collected_actions:
-        print(f"\n{'=' * 80}")
+        if not args.trend_stats: print(f"\n{'=' * 80}")
         # Exemple:
         # {'action': 'enter', 'side': 'bear_call', 'entry_idx': 16341, 'entry_date': Timestamp('2026-12-07 00:00:00'),
         #  'dte': 5, 'exit_days': 3, 'short_strike': 7330.0, 'long_strike': 7370.0, 'credit': 11.99,
         #  'max_loss': 28.01, 'trend_age_at_entry': 1, 'trend': 'bear', 'trend_bars': 1, 'min-trend-bars': 0}
-        print(f"{results_of_realtime} {file_path}")
-        print(f"{'=' * 80}")
+        if not args.trend_stats: print(f"{results_of_realtime} {file_path}")
+        if not args.trend_stats: print(f"{'=' * 80}")
 
     print(f"\n{len(collected_actions)} modèle(s) avec action={args.action or 'any'} / side={args.side or 'any'}")
     if args.trend_stats:
