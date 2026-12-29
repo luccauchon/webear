@@ -7,10 +7,23 @@ Exemples :
     python filter_and_run.py --dte 5 20 --test-win-rate 0.6 1.0 --st-multiplier 1.0 4.0 --side bear_call
     python filter_and_run.py --min-density 0.05 --min-trend-bars 2 --filter-only
     python filter_and_run.py --action any --side any --verbose
+    python filter_and_run.py --action any --side any --trend-stats
 """
+try:
+    from version import sys__name, sys__version
+except ImportError:
+    # Fallback: dynamically add parent directory to path if 'version' module isn't found
+    import sys
+    import pathlib
 
+    current_dir = pathlib.Path(__file__).resolve()
+    parent_dir = current_dir.parent.parent.parent
+    sys.path.insert(0, str(parent_dir))
+    from version import sys__name, sys__version
 import argparse
 import os
+import statistics
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
 from fnmatch import fnmatch
@@ -75,6 +88,9 @@ def parse_args(argv=None):
                         help="Nombre de processus (cœurs) utilisés.")
     parser.add_argument("--filter-only", dest="run_selected_files", action="store_false",
                         help="Ne faire que le filtrage, sans exécuter les modèles en realtime.")
+    parser.add_argument("--trend-stats", action="store_true",
+                        help="Afficher un résumé des tendances courantes (bull/bear, longueurs, actions) "
+                             "de tous les modèles exécutés en realtime, avant le filtre action/side.")
     parser.add_argument("--verbose", action="store_true",
                         help="Afficher les lignes de log du filtrage et les erreurs ignorées.")
     parser.set_defaults(run_selected_files=True)
@@ -153,6 +169,7 @@ _PARAM_SECTIONS = (
     ("EXÉCUTION", (
         ("workers (-j)",   "workers",            _f_num),
         ("run realtime",   "run_selected_files", _f_bool),
+        ("trend stats",    "trend_stats",        _f_bool),
         ("verbose",        "verbose",            _f_bool),
     )),
 )
@@ -257,7 +274,7 @@ def process_file(a_file, args):
 # ----------------------------------------------------------------------------- #
 # Étape 2 : exécution realtime d'un modèle (exécuté en parallèle)
 # ----------------------------------------------------------------------------- #
-def run_realtime_model(file_path, prefetched_df, wanted_side=None, wanted_action="enter", verbose=False):
+def run_realtime_model(file_path, prefetched_df, wanted_side=None, wanted_action="enter", verbose=False, trend_stats=False):
     try:
         results_of_realtime = supertrend_entry(
             args=SimpleNamespace(
@@ -270,21 +287,103 @@ def run_realtime_model(file_path, prefetched_df, wanted_side=None, wanted_action
         )
         if not results_of_realtime:
             return None
-        # print(f"{results_of_realtime['trend']}::{results_of_realtime['trend_bars']}")
 
         action = results_of_realtime.get("action")
         side = results_of_realtime.get("side")
-
-        if wanted_action is not None and action != wanted_action:
+        matched = ((wanted_action is None or action == wanted_action)
+                   and (wanted_side is None or side == wanted_side))
+        # --trend-stats : les modèles non retenus par le filtre action/side sont
+        # quand même renvoyés (matched=False) pour alimenter les statistiques.
+        if not matched and not trend_stats:
             return None
-        if wanted_side is not None and side != wanted_side:
-            return None
 
-        return results_of_realtime, file_path
+        return results_of_realtime, file_path, matched
     except Exception as exc:
         if verbose:
             print(f"[error] {os.path.basename(file_path)}: {type(exc).__name__}: {exc}")
         return None
+
+
+# ----------------------------------------------------------------------------- #
+# Statistiques des tendances courantes (--trend-stats)
+# ----------------------------------------------------------------------------- #
+def print_trend_summary(records, width=94):
+    """Résumé des tendances courantes (trend / trend_bars) de tous les modèles exécutés.
+
+    `records` = dicts realtime collectés AVANT le filtre action/side.
+    """
+    bar, thin = "=" * width, "-" * width
+    print(f"\n{bar}")
+    if not records:
+        print("  STATISTIQUES DES TENDANCES : aucun résultat realtime.")
+        print(bar, flush=True)
+        return
+
+    n_total = len(records)
+    by_trend = {"bull": [], "bear": [], "none": []}
+    for r in records:
+        by_trend.setdefault(r.get("trend") or "none", []).append(r)
+    lengths = {t: [int(r.get("trend_bars") or 0) for r in recs] for t, recs in by_trend.items()}
+
+    print(f"  STATISTIQUES DES TENDANCES COURANTES  |  {n_total} modèles realtime (avant filtre action/side)")
+    print(bar)
+
+    # --- Répartition bull / bear / none ---
+    print("  [ RÉPARTITION DES TENDANCES ]")
+    max_count = max(len(recs) for recs in by_trend.values())
+    for label in ("bull", "bear", "none"):
+        n = len(by_trend[label])
+        # '#' plutôt que '█' : sûr même si stdout est redirigé (cp1252 sur Windows).
+        hist = "#" * round(40 * n / max_count) if max_count else ""
+        print(f"    {label:<5} {n:>5}  ({n / n_total:6.2%})  {hist}")
+
+    # --- Longueurs de la tendance actuelle (trend_bars) ---
+    print(thin)
+    print("  [ LONGUEUR DE LA TENDANCE ACTUELLE (trend_bars) ]")
+    print(f"    {'type':<6}{'n':>6}{'min':>6}{'médiane':>10}{'moyenne':>10}{'max':>6}")
+    for label, lens in (("bull", lengths["bull"]), ("bear", lengths["bear"]),
+                        ("total", lengths["bull"] + lengths["bear"])):
+        if not lens:
+            continue
+        print(f"    {label:<6}{len(lens):>6}{min(lens):>6}"
+              f"{statistics.median(lens):>10.1f}{statistics.mean(lens):>10.1f}{max(lens):>6}")
+
+    # --- Distribution des longueurs par tranches ---
+    print(thin)
+    print("  [ DISTRIBUTION DES LONGUEURS (barres) ]")
+    print(f"    {'barres':<8}{'bull':>16}{'bear':>16}")
+    for label, lo, hi in (("1", 1, 1), ("2-3", 2, 3), ("4-7", 4, 7),
+                          ("8-15", 8, 15), ("16-30", 16, 30), (">30", 31, None)):
+        cells = []
+        for t in ("bull", "bear"):
+            lens = lengths[t]
+            n = sum(1 for x in lens if x >= lo and (hi is None or x <= hi))
+            cells.append(f"{n} ({n / len(lens):.1%})" if lens else "--")
+        print(f"    {label:<8}{cells[0]:>16}{cells[1]:>16}")
+
+    # --- Croisement tendance × action ---
+    actions = sorted({r.get("action") or "?" for r in records})
+    print(thin)
+    print("  [ TENDANCE × ACTION ]")
+    print(f"    {'trend':<7}" + "".join(f"{a:>9}" for a in actions))
+    for label in ("bull", "bear", "none"):
+        counts = Counter(r.get("action") or "?" for r in by_trend[label])
+        print(f"    {label:<7}" + "".join(f"{counts.get(a, 0):>9}" for a in actions))
+
+    # --- Autres informations disponibles dans les dicts realtime ---
+    print(thin)
+    print("  [ AUTRES INFORMATIONS ]")
+    side_counts = Counter(r.get("side") for r in records if r.get("side"))
+    if side_counts:
+        print("    côtés (positions)    : " + " | ".join(f"{s}: {n}" for s, n in sorted(side_counts.items())))
+    for label in ("bull", "bear"):
+        wrs = [float(r.get("test_winrate") or 0.0) for r in by_trend[label]]
+        if wrs:
+            print(f"    win rate test ({label}) : {statistics.mean(wrs):.2%} en moyenne")
+    mtb_counts = Counter(r.get("min-trend-bars") for r in records if r.get("min-trend-bars") is not None)
+    if mtb_counts:
+        print("    min-trend-bars       : " + " | ".join(f"{v}: {n} modèles" for v, n in sorted(mtb_counts.items())))
+    print(bar, flush=True)
 
 
 # ----------------------------------------------------------------------------- #
@@ -336,18 +435,23 @@ def entry(argv=None):
     selected_files.sort()
     print(f"Exécution de supertrend_entry sur {args.workers} cœurs...")
     collected_actions = []
+    trend_records = []
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
         futures_run = {
             executor.submit(
                 run_realtime_model, file_path, prefetched_df,
-                args.side, args.action, args.verbose,
+                args.side, args.action, args.verbose, args.trend_stats,
             ): file_path
             for file_path in selected_files
         }
         for future in tqdm(as_completed(futures_run), total=len(futures_run), desc="Processing models"):
             result = future.result()
             if result is not None:
-                collected_actions.append(result)
+                results_of_realtime, file_path, matched = result
+                if args.trend_stats:
+                    trend_records.append(results_of_realtime)
+                if matched:
+                    collected_actions.append((results_of_realtime, file_path))
 
     # --- AFFICHAGE FINAL (trié pour un résultat déterministe) ---
     collected_actions.sort(key=lambda item: item[1])
@@ -361,6 +465,8 @@ def entry(argv=None):
         print(f"{'=' * 80}")
 
     print(f"\n{len(collected_actions)} modèle(s) avec action={args.action or 'any'} / side={args.side or 'any'}")
+    if args.trend_stats:
+        print_trend_summary(trend_records)
     return collected_actions
 
 
