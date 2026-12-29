@@ -69,7 +69,7 @@ def parse_args(argv=None):
                         help="Action recherchée : enter, exit, hold, ... ou 'any' (aucun filtre).")
 
     # --- Exécution ---
-    parser.add_argument("-j", "--workers", type=int, default=8,
+    parser.add_argument("-j", "--workers", type=int, default=12,
                         help="Nombre de processus (cœurs) utilisés.")
     parser.add_argument("--filter-only", dest="run_selected_files", action="store_false",
                         help="Ne faire que le filtrage, sans exécuter les modèles en realtime.")
