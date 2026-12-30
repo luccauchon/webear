@@ -1081,7 +1081,7 @@ def entry(args):
         print()
         print(full_details_report(prices, df, ana, proj, causal_ok, fast_diff,
                                   target_lead=T, **params))
-
+    print(f"C'est « {f_te:.0f} % des retournements du cycle filtré ont été précédés d'un retournement du Predictor ≥{T} barre avant »")
     return {
         "target_lead": T,
         "params": dict(params),
