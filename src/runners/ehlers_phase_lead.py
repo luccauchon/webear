@@ -458,13 +458,14 @@ def check_causality(price, n: int = 400, **kw) -> bool:
 # Data
 # ----------------------------------------------------------------------
 def load_prices(ticker: str = "^GSPC", dataset_id: str = "day",
-                csv: str | None = None) -> pd.Series:
+                csv: str | None = None, realtime: bool = False) -> pd.Series:
     """Close prices as a Series (keeps the date index for the plot)."""
     if csv:
         return _demo_prices(csv)
     if factory_load_data is not None:
         try:
-            raw = factory_load_data(_dataset_id=dataset_id, _ticker=ticker)
+            raw = factory_load_data(_dataset_id=dataset_id, _ticker=ticker,
+                                    _args={"realtime": realtime})
             if isinstance(raw, pd.DataFrame):
                 if isinstance(raw.columns, pd.MultiIndex):
                     s = raw[("Close", ticker)]
@@ -684,16 +685,19 @@ def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150, zoom: int = 60,
 
 
 def next_bars_projection(df: pd.DataFrame, ahead: int = 2,
-                         project_bars: float | None = None) -> dict:
+                         project_bars: float | None = None,
+                         lp_period: int = 14, phase_shift: float = 45.0) -> dict:
     """What the Predictor implies for the next `ahead` bars, known at bar t.
 
     Predictor[t] estimates the cycle at t+lead, so the cycle at t+k is estimated
     by Predictor[t+k-lead] (already computed -> causal). lead defaults to the
-    nominal 2 bars of a 20-bar cycle at 45 deg.
+    nominal lead of the design cycle P = sqrt(2)*lp_period (~20 bars at lp=14),
+    the geometric center of the band-pass [lp_period, 2*lp_period].
     Bias: projected cycle above today's cycle AND rising -> UP (sell ATM PUT
     credit spread); below AND falling -> DOWN (sell ATM CALL credit spread).
     """
-    lead = nominal_lead_bars(20.0, 45.0) if project_bars is None else float(project_bars)
+    lead = (nominal_lead_bars(math.sqrt(2.0) * lp_period, phase_shift)
+            if project_bars is None else float(project_bars))
     li = int(round(lead))
     pp = df["PredictorPrice"].to_numpy(dtype=float)
     ipc = df["InPhasePrice"].to_numpy(dtype=float)
@@ -813,8 +817,9 @@ def full_details_report(prices, df: pd.DataFrame, ana: dict, proj: dict,
     nom = np.array([nominal_lead_bars(float(p), phase_shift) for p in grid])
     peff = float(grid[np.argmin(np.abs(nom - ana["best_lag"]))])
     L += [sep,
-          f" 2) AVANCE NOMINALE (théorie, cycle pur de 20 barres @ {phase_shift:g}°) : "
-          f"{bars(nominal_lead_bars(20.0, phase_shift))}",
+          f" 2) AVANCE NOMINALE (théorie, cycle design P={math.sqrt(2.0) * lp_period:.1f} "
+          f"barres @ {phase_shift:g}°) : "
+          f"{bars(nominal_lead_bars(math.sqrt(2.0) * lp_period, phase_shift))}",
           "    Predictor = cos(phase)*InPhase + sin(phase)*Quadrature ; Quad = IP[t]-IP[t-2]",
           "    (copie avancée ~90 deg mais centrée 1 barre en arrière, puis mélange).",
           "    L'avance en barres DÉPEND de la période : un angle fixe n'est pas un",
@@ -871,6 +876,8 @@ def full_details_report(prices, df: pd.DataFrame, ana: dict, proj: dict,
     L += [sep,
           f" 7) PROJECTION DES PROCHAINES BARRES (lead = {bars(proj['lead'])})",
           f"    {vals}   | pente {proj['slope']:+.1f} $/barre",
+          *(["    Horizon 1 barre : la direction vient de l'écart projeté vs cycle actuel."]
+            if len(proj["values"]) == 1 else []),
           f"    cycle actuel = {proj['cur_cycle']:.1f} $ | écart projeté {proj['delta']:+.1f} $ | "
           f"close (réf. ATM) = {proj['close']:.1f} $",
           f"    BIAIS {proj['bias']} -> {action_fr}",
@@ -946,9 +953,11 @@ if __name__ == "__main__":
                          "95%% train, final eval on 5%% test; best params used below")
     ap.add_argument("--verbose", action="store_true",
                     help="show the Optuna progress bar during --optimize")
+    ap.add_argument("--realtime", action="store_true",
+                    help="append realtime bars via factory_load_data(_args={'realtime': True})")
     args = ap.parse_args()
 
-    prices = load_prices("^GSPC", dataset_id="day")
+    prices = load_prices("^GSPC", dataset_id="day", realtime=args.realtime)
     warmup = min(500, max(0, len(prices) - 250))       # keep >= 250 plottable bars
 
     params = {"lp_period": 14, "phase_shift": 45.0, "hp_period": 72}
@@ -977,16 +986,34 @@ if __name__ == "__main__":
                       % (100 * np.mean(lt >= 1), dflt, np.median(lt), len(lt)))
 
     df = freq_predictor(prices, warmup=warmup, **params)
-    lead = nominal_lead_bars(20.0, params["phase_shift"])
+    p_design = math.sqrt(2.0) * params["lp_period"]   # band-pass center ~ sqrt(lp*2lp)
+    lead = nominal_lead_bars(p_design, params["phase_shift"])
+    ana = cycle_lead_analysis(df)
+    # horizon = empirical lead (median TP lead, the --optimize target), not the
+    # nominal design-cycle lead: with lead=1 only t+1 is knowable at t
+    lead_emp = (max(1, int(round(float(np.median(ana["tp_leads"])))))
+                if len(ana["tp_leads"]) else max(1, int(round(lead))))
+    proj = next_bars_projection(df, ahead=lead_emp, project_bars=lead_emp)
 
     show = ["Price", "RMS", "Baseline", "InPhase", "Predictor",
             "InPhasePrice", "PredictorPrice"]
-    print(df.tail(10)[show].round(4))
+    if isinstance(prices.index, pd.DatetimeIndex):
+        fut = pd.bdate_range(start=prices.index[-1] + pd.offsets.BDay(1), periods=lead_emp)
+    else:
+        fut = pd.RangeIndex(len(prices), len(prices) + lead_emp)
+    fut_df = pd.DataFrame(np.nan, index=fut, columns=COLS)
+    for k, v in proj["values"].items():
+        fut_df.loc[fut[k - 1], "PredictorPrice"] = v
+    print(pd.concat([df.tail(10), fut_df])[show].round(4))
+    print("future rows: PredictorPrice = cycle estimate at t+k "
+          "(= PredictorPrice[t+k-%d]); NaN = not knowable at t" % proj["lead_bars"])
+    print("last-bar residual Price - InPhasePrice = %.2f $ (out-of-band component)"
+          % (df["Price"].iloc[-1] - df["InPhasePrice"].iloc[-1]))
     causal_ok = check_causality(prices, n=min(400, len(prices)))
     print("causal:", causal_ok)
-    print("nominal lead for a 20-bar cycle @%g°: %.2f bars" % (params["phase_shift"], lead))
+    print("nominal lead for design cycle P=%.1f bars @%g°: %.2f bars"
+          % (p_design, params["phase_shift"], lead))
 
-    ana = cycle_lead_analysis(df)
     tl = ana["tp_leads"]
     zl = ana["zc_leads"]
     print("xcorr best lag: %+d bars (r=%.3f)" % (ana["best_lag"], ana["best_corr"]))
@@ -1006,18 +1033,19 @@ if __name__ == "__main__":
     except ImportError:
         pass
 
-    proj = next_bars_projection(df, ahead=2, project_bars=lead)
-    print("next-bars projection ($):", {f"t+{k}": round(v, 1) for k, v in proj["values"].items()},
+    print("next-bars projection ($, lead=%d empirical):" % proj["lead_bars"],
+          {f"t+{k}": round(v, 1) for k, v in proj["values"].items()},
           "| slope %+.1f $/bar" % proj["slope"], "| bias", proj["bias"], "->", proj["action"])
 
     if not args.no_plot:
         try:
             # project_bars=lead  -> draw the predictor where it aims (2 bars ahead)
-            plot_predictor(df, last=250, project_bars=lead,
+            plot_predictor(df, last=250, project_bars=lead_emp,
                            phase_shift=params["phase_shift"])
             plot_predictor_vs_cycle(df, last=150, zoom=60, analysis=ana,
                                     phase_shift=params["phase_shift"])
-            plot_next_bars_decision(df, history=10, ahead=2)
+            plot_next_bars_decision(df, history=10, ahead=lead_emp,
+                                    project_bars=lead_emp)
         except ImportError:
             pass
 
