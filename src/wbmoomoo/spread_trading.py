@@ -7,6 +7,8 @@ Quatre fonctions réutilisables:
     list_open_orders         -> lister les ordres en cours (non entièrement exécutés)
 
 Par défaut: sous-jacent SPX, largeur de 5 points, environnement SIMULATE (paper).
+Le sous-jacent est paramétrable via `underlying` (code moomoo, défaut "US..SPX");
+indices: double point (ex. "US..SPX"), actions/ETF: simple (ex. "US.SPY", "US.AAPL").
 
 Le strike "ancre" (`short_strike`) est celui que l'on VEND. Le second strike est
 soit fourni explicitement (`long_strike`), soit déduit de la largeur `width`:
@@ -19,6 +21,8 @@ Exemples:
     sell_credit_spread("2026-12-31", 6800, option_type="PUT",
                        order_type="LIMIT", price=0.50, trd_env="REAL",
                        unlock_password="VOTRE_MOT_DE_PASSE")   # combo => compte réel
+    get_credit_spread_price("2026-12-31", 680, 675, option_type="PUT",
+                            underlying="US.SPY")                 # autre sous-jacent (SPY)
 
 Prérequis:
     - OpenD démarré et connecté (host 127.0.0.1, port 11111).
@@ -60,7 +64,7 @@ from moomoo import (
 
 HOST = "127.0.0.1"
 PORT = 11111
-UNDERLYING = "US..SPX"  # SPX chez moomoo; les contrats sont de la forme US.SPXW...
+DEFAULT_UNDERLYING = "US..SPX"  # défaut SPX; paramétrable (ex. "US.SPY", "US.AAPL")
 DEFAULT_WIDTH = 5.0
 
 __all__ = [
@@ -133,15 +137,15 @@ def _resolve_strikes(short_strike, long_strike, width, opt):
     return short_strike, long_strike
 
 
-def _find_codes(quote_ctx, expiry, short_strike, long_strike, opt):
-    """Trouve les codes de contrats exacts via la chaîne d'options SPX."""
-    ret, chain = quote_ctx.get_option_chain(UNDERLYING, start=expiry, end=expiry, option_type=opt)
+def _find_codes(quote_ctx, expiry, short_strike, long_strike, opt, underlying):
+    """Trouve les codes de contrats exacts via la chaîne d'options du sous-jacent."""
+    ret, chain = quote_ctx.get_option_chain(underlying, start=expiry, end=expiry, option_type=opt)
     if ret != RET_OK:
         raise RuntimeError(f"get_option_chain: {chain}")
 
     want = {short_strike, long_strike}
     sub = chain[chain["strike_price"].isin(want)]
-    # Préfère le règlement PM (contrats SPXW) si les deux strikes y sont dispo.
+    # Pour les indices (ex. SPX), préfère le règlement PM si les deux strikes y sont dispo.
     if "option_settlement_mode" in sub.columns:
         pm = sub[sub["option_settlement_mode"] == "PM"]
         if want.issubset(set(pm["strike_price"])):
@@ -186,8 +190,11 @@ def _maybe_unlock(trade_ctx, env, unlock_password):
 # 1) Prix d'un credit spread
 # --------------------------------------------------------------------------- #
 def get_credit_spread_price(expiry, short_strike, long_strike=None, width=DEFAULT_WIDTH,
-                            option_type="PUT", host=HOST, port=PORT):
+                            option_type="PUT", underlying=DEFAULT_UNDERLYING, host=HOST, port=PORT):
     """Retourne le crédit net d'un put/call credit spread (dict).
+
+    `underlying` est le code moomoo du sous-jacent (défaut "US..SPX"). Indices:
+    double point (ex. "US..SPX"); actions/ETF: simple (ex. "US.SPY", "US.AAPL").
 
     Le crédit est POSITIF quand on reçoit. Trois estimations:
         credit_bid  = short_bid - long_ask   (marketable: traverse le spread)
@@ -199,7 +206,7 @@ def get_credit_spread_price(expiry, short_strike, long_strike=None, width=DEFAUL
     short_strike, long_strike = _resolve_strikes(short_strike, long_strike, width, opt)
 
     with _quote(host, port) as q:
-        short_code, long_code = _find_codes(q, expiry, short_strike, long_strike, opt)
+        short_code, long_code = _find_codes(q, expiry, short_strike, long_strike, opt, underlying)
         ret, snap = q.get_market_snapshot([short_code, long_code])
         if ret != RET_OK:
             raise RuntimeError(f"get_market_snapshot: {snap}")
@@ -230,12 +237,13 @@ def get_credit_spread_price(expiry, short_strike, long_strike=None, width=DEFAUL
 # 2) Vendre un credit spread (ordre combo)
 # --------------------------------------------------------------------------- #
 def sell_credit_spread(expiry, short_strike, long_strike=None, width=DEFAULT_WIDTH,
-                       option_type="PUT", order_type="LIMIT", price=None, qty=1,
-                       trd_env=TrdEnv.SIMULATE, acc_id=0, host=HOST, port=PORT,
-                       unlock_password=None, remark=""):
+                       option_type="PUT", underlying=DEFAULT_UNDERLYING, order_type="LIMIT",
+                       price=None, qty=1, trd_env=TrdEnv.SIMULATE, acc_id=0, host=HOST,
+                       port=PORT, unlock_password=None, remark=""):
     """Vend un put/call credit spread via un ordre combo (2 jambes).
 
     Args:
+        underlying: code moomoo du sous-jacent (défaut "US..SPX"; ex. "US.SPY").
         price: crédit net souhaité, POSITIF (ex. 0.50 = 50$ par spread).
                Requis pour LIMIT; ignoré pour MARKET.
         order_type: 'LIMIT' (défaut) ou 'MARKET'.
@@ -265,7 +273,7 @@ def sell_credit_spread(expiry, short_strike, long_strike=None, width=DEFAULT_WID
         raise ValueError("order_type doit être 'LIMIT' ou 'MARKET'")
 
     with _quote(host, port) as q:
-        short_code, long_code = _find_codes(q, expiry, short_strike, long_strike, opt)
+        short_code, long_code = _find_codes(q, expiry, short_strike, long_strike, opt, underlying)
 
     sell_leg = ComboLeg()
     sell_leg.code, sell_leg.trd_side, sell_leg.qty_ratio = short_code, TrdSide.SELL, 1
@@ -324,11 +332,11 @@ if __name__ == "__main__":
     from pprint import pprint
 
     with _quote() as q:
-        ret, exp = q.get_option_expiration_date(UNDERLYING)
+        ret, exp = q.get_option_expiration_date(DEFAULT_UNDERLYING)
         if ret != RET_OK:
             raise RuntimeError(f"get_option_expiration_date: {exp}")
         expiry = exp.iloc[0]["strike_time"]
-        ret, chain = q.get_option_chain(UNDERLYING, start=expiry, end=expiry, option_type=OptionType.PUT)
+        ret, chain = q.get_option_chain(DEFAULT_UNDERLYING, start=expiry, end=expiry, option_type=OptionType.PUT)
         if ret != RET_OK:
             raise RuntimeError(f"get_option_chain: {chain}")
 
