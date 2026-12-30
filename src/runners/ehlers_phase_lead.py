@@ -38,7 +38,9 @@ Requires: numpy, pandas.  Optional: scipy (fast path), matplotlib (plot),
 fetchers.data_factory / yfinance (data).
 
 CLI: --no-plot skips all figures (console only); --full-details appends the
-explained 7-point report with the live values of the run.
+explained 7-point report with the live values of the run; --optimize runs an
+Optuna search of the filter parameters (TSCV on 95% train, 5% test at the end)
+and uses the best params for the rest of the run.
 """
 from __future__ import annotations
 try:
@@ -363,6 +365,35 @@ def _match_leads(pred_idx: np.ndarray, cyc_idx: np.ndarray,
     return pairs, np.asarray(leads, dtype=int)
 
 
+def _tp_events(ip: np.ndarray, pr: np.ndarray, order: int = 2,
+               max_lead: int = 8, max_lag: int = 2):
+    ip_max, ip_min = _local_extrema(ip, order)
+    pr_max, pr_min = _local_extrema(pr, order)
+    pairs = ([("max", p, t) for p, t in _match_leads(pr_max, ip_max, max_lead, max_lag)[0]]
+             + [("min", p, t) for p, t in _match_leads(pr_min, ip_min, max_lead, max_lag)[0]])
+    leads = np.asarray([t - p for _, p, t in pairs], dtype=int)
+    return pairs, leads, ip_max, ip_min, pr_max, pr_min
+
+
+def turning_point_leads(df: pd.DataFrame, order: int = 2,
+                        max_lead: int = 8, max_lag: int = 2) -> np.ndarray:
+    """Lead (bars) of Predictor vs Filtered Cycle at matched turning points,
+    on the valid (non-NaN) region of df."""
+    ip = df["InPhase"].to_numpy(dtype=float)
+    pr = df["Predictor"].to_numpy(dtype=float)
+    ok = np.isfinite(ip) & np.isfinite(pr)
+    return _tp_events(ip[ok], pr[ok], order, max_lead, max_lag)[1]
+
+
+def lead_score(leads: np.ndarray, median_penalty: float = 0.10) -> float:
+    """Optuna objective: fraction of turning points with lead >= 1 bar, minus
+    median_penalty per bar of |median lead - 1| (want >=1 bar, centered on 1)."""
+    if len(leads) == 0:
+        return 0.0
+    return float(np.mean(leads >= 1)
+                 - median_penalty * abs(float(np.median(leads)) - 1.0))
+
+
 def cycle_lead_analysis(df: pd.DataFrame, order: int = 2,
                         max_lead: int = 8, max_lag: int = 2,
                         max_corr_lag: int = 10) -> dict:
@@ -387,11 +418,8 @@ def cycle_lead_analysis(df: pd.DataFrame, order: int = 2,
         xc[j] = np.corrcoef(a, b)[0, 1]
     best = int(lags[np.argmax(xc)])
 
-    ip_max, ip_min = _local_extrema(ip, order)
-    pr_max, pr_min = _local_extrema(pr, order)
-    tp_pairs = ([("max", p, t) for p, t in _match_leads(pr_max, ip_max, max_lead, max_lag)[0]]
-                + [("min", p, t) for p, t in _match_leads(pr_min, ip_min, max_lead, max_lag)[0]])
-    tp_leads = np.asarray([t - p for _, p, t in tp_pairs], dtype=int)
+    tp_pairs, tp_leads, ip_max, ip_min, pr_max, pr_min = _tp_events(
+        ip, pr, order, max_lead, max_lag)
 
     ip_up, ip_dn = _zero_crossings(ip)
     pr_up, pr_dn = _zero_crossings(pr)
@@ -500,7 +528,8 @@ def _shift_index(index: pd.Index, bars: float) -> pd.Index:
 
 def plot_predictor(df: pd.DataFrame, last: int = 250,
                    title: str = "Ehlers Frequency Predictor",
-                   project_bars: float = 0.0, oscillator: bool = True):
+                   project_bars: float = 0.0, oscillator: bool = True,
+                   phase_shift: float = 45.0):
     """Top panel: values restored to REAL PRICE units (dollars on the y-axis).
 
         black  : the actual close
@@ -538,7 +567,7 @@ def plot_predictor(df: pd.DataFrame, last: int = 250,
     if ax2 is not None:
         ax2.axhline(0.0, color="grey", lw=0.8)
         ax2.plot(d.index, d["InPhase"], color="red", lw=1.1, label="InPhase (normalized)")
-        ax2.plot(d.index, d["Predictor"], color="blue", lw=1.1, label="Predictor (+45°)")
+        ax2.plot(d.index, d["Predictor"], color="blue", lw=1.1, label=f"Predictor (+{phase_shift:g}°)")
         ax2.set_ylabel("RMS units")
         ax2.legend(loc="upper left")
         ax2.grid(alpha=0.3)
@@ -550,7 +579,8 @@ def plot_predictor(df: pd.DataFrame, last: int = 250,
 def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150, zoom: int = 60,
                             analysis: dict | None = None,
                             title: str = "Predictor vs Filtered Cycle (InPhase)",
-                            save_path: str | None = None):
+                            save_path: str | None = None,
+                            phase_shift: float = 45.0):
     """Focused view of the phase-advance question, in normalized (RMS) units:
 
       row 1 : Filtered Cycle (red) vs Predictor (blue) on the last `last` bars,
@@ -589,7 +619,7 @@ def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150, zoom: int = 60,
         ax.plot(x[lo:], ip_d[lo:], color="red", lw=1.3,
                 label="Filtered Cycle (InPhase)")
         ax.plot(x[lo:], pr_d[lo:], color="blue", lw=1.3,
-                label="Predictor (+45°)")
+                label=f"Predictor (+{phase_shift:g}°)")
         for g in analysis["ip_max"]:
             xx = in_win(off + int(g), lo)
             if xx is not None:
@@ -852,8 +882,58 @@ def full_details_report(prices, df: pd.DataFrame, ana: dict, proj: dict,
 
 
 # ----------------------------------------------------------------------
+# --optimize : Optuna search of the filter parameters (TSCV on 95% train,
+# final evaluation on the last 5% test)
+# ----------------------------------------------------------------------
+def optimize_filters(prices, n_trials: int = 500, n_splits: int = 5,
+                     train_frac: float = 0.95, seed: int = 42,
+                     median_penalty: float = 0.10, verbose: bool = False) -> dict:
+    """Maximize lead_score (frac(lead>=1) - penalty*|median lead - 1|) over
+    lp_period / phase_shift / hp_period (rms_length stays 135).
+
+    Train = first `train_frac` of the series, scored by TimeSeriesSplit folds
+    (events detected inside each validation fold). Test = last 1-train_frac,
+    evaluated once at the end with the best params (filters are causal, so
+    test values only see the past). Default params scored on the same test
+    for comparison.
+    """
+    import optuna
+    from sklearn.model_selection import TimeSeriesSplit
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    n = len(prices)
+    n_train = int(n * train_frac)
+    train = prices.iloc[:n_train]
+    folds = list(TimeSeriesSplit(n_splits=n_splits).split(np.arange(n_train)))
+
+    def objective(trial):
+        params = {"lp_period": trial.suggest_int("lp_period", 8, 30),
+                  "phase_shift": trial.suggest_float("phase_shift", 15.0, 75.0),
+                  "hp_period": trial.suggest_int("hp_period", 40, 120)}
+        dtr = freq_predictor_fast(train, warmup=500, **params)
+        scores = [lead_score(turning_point_leads(dtr.iloc[va]), median_penalty)
+                  for _, va in folds]
+        return float(np.mean(scores)) - float(np.std(scores))
+
+    sampler = optuna.samplers.TPESampler(seed=seed, n_startup_trials=20)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=verbose)
+
+    best = dict(study.best_params)
+    test = slice(n_train, n)
+    lt = turning_point_leads(freq_predictor_fast(prices, warmup=500, **best).iloc[test])
+    ld = turning_point_leads(freq_predictor_fast(prices, warmup=500).iloc[test])
+    return {"params": best, "train_score": float(study.best_value),
+            "n_trials": n_trials, "n_splits": n_splits, "n_train": n_train,
+            "test_leads": lt, "test_default_leads": ld,
+            "test_score": lead_score(lt, median_penalty),
+            "test_default_score": lead_score(ld, median_penalty),
+            "median_penalty": median_penalty}
+
+
+# ----------------------------------------------------------------------
 # CLI demo (no trades, like the Zorro script): figures unless --no-plot,
-# explained 7-point report with --full-details
+# explained 7-point report with --full-details, Optuna search with --optimize
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Ehlers Frequency Predictor demo")
@@ -861,20 +941,50 @@ if __name__ == "__main__":
                     help="skip all matplotlib figures (console output only)")
     ap.add_argument("--full-details", action="store_true",
                     help="print the explained 7-point report with live values at the end")
+    ap.add_argument("--optimize", action="store_true",
+                    help="Optuna search of lp_period/phase_shift/hp_period: TSCV on "
+                         "95%% train, final eval on 5%% test; best params used below")
+    ap.add_argument("--verbose", action="store_true",
+                    help="show the Optuna progress bar during --optimize")
     args = ap.parse_args()
 
     prices = load_prices("^GSPC", dataset_id="day")
     warmup = min(500, max(0, len(prices) - 250))       # keep >= 250 plottable bars
 
-    df = freq_predictor(prices, lp_period=14, phase_shift=45.0, warmup=warmup)
-    lead = nominal_lead_bars(20.0, 45.0)
+    params = {"lp_period": 14, "phase_shift": 45.0, "hp_period": 72}
+    if args.optimize:
+        try:
+            opt = optimize_filters(prices, verbose=args.verbose)
+        except ImportError as exc:
+            print("--optimize requires optuna and sklearn:", exc)
+            opt = None
+        if opt is not None:
+            params = opt["params"]
+            lt, ld = opt["test_leads"], opt["test_default_leads"]
+            dflt = 100 * np.mean(ld >= 1) if len(ld) else float("nan")
+            print("optuna: %d trials, TSCV %d folds, train %.0f%% / test %.0f%%"
+                  % (opt["n_trials"], opt["n_splits"],
+                     100 * opt["n_train"] / len(prices),
+                     100 * (1 - opt["n_train"] / len(prices))))
+            print("score = mean_folds[frac(lead>=1) - %.2f*|median lead - 1|] - std_folds"
+                  % opt["median_penalty"])
+            print("best params:", params)
+            print("train TSCV score: %.3f" % opt["train_score"])
+            print("test score: %.3f (default params: %.3f)"
+                  % (opt["test_score"], opt["test_default_score"]))
+            if len(lt):
+                print("test leads>=1: %.0f%% (default %.0f%%) | median %.1f bars | n=%d"
+                      % (100 * np.mean(lt >= 1), dflt, np.median(lt), len(lt)))
+
+    df = freq_predictor(prices, warmup=warmup, **params)
+    lead = nominal_lead_bars(20.0, params["phase_shift"])
 
     show = ["Price", "RMS", "Baseline", "InPhase", "Predictor",
             "InPhasePrice", "PredictorPrice"]
     print(df.tail(10)[show].round(4))
     causal_ok = check_causality(prices, n=min(400, len(prices)))
     print("causal:", causal_ok)
-    print("nominal lead for a 20-bar cycle @45°: %.2f bars" % lead)
+    print("nominal lead for a 20-bar cycle @%g°: %.2f bars" % (params["phase_shift"], lead))
 
     ana = cycle_lead_analysis(df)
     tl = ana["tp_leads"]
@@ -890,25 +1000,27 @@ if __name__ == "__main__":
 
     fast_diff = None
     try:  # fast path must match the reference implementation (all columns)
-        fast = freq_predictor_fast(prices, warmup=warmup)
+        fast = freq_predictor_fast(prices, warmup=warmup, **params)
         fast_diff = float(np.nanmax(np.abs(df.to_numpy() - fast.to_numpy())))
         print("max |loop - vectorised| =", fast_diff)
     except ImportError:
         pass
 
-    proj = next_bars_projection(df, ahead=2)
+    proj = next_bars_projection(df, ahead=2, project_bars=lead)
     print("next-bars projection ($):", {f"t+{k}": round(v, 1) for k, v in proj["values"].items()},
           "| slope %+.1f $/bar" % proj["slope"], "| bias", proj["bias"], "->", proj["action"])
 
     if not args.no_plot:
         try:
             # project_bars=lead  -> draw the predictor where it aims (2 bars ahead)
-            plot_predictor(df, last=250, project_bars=lead)
-            plot_predictor_vs_cycle(df, last=150, zoom=60, analysis=ana)
+            plot_predictor(df, last=250, project_bars=lead,
+                           phase_shift=params["phase_shift"])
+            plot_predictor_vs_cycle(df, last=150, zoom=60, analysis=ana,
+                                    phase_shift=params["phase_shift"])
             plot_next_bars_decision(df, history=10, ahead=2)
         except ImportError:
             pass
 
     if args.full_details:
         print()
-        print(full_details_report(prices, df, ana, proj, causal_ok, fast_diff))
+        print(full_details_report(prices, df, ana, proj, causal_ok, fast_diff, **params))
