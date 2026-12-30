@@ -6,9 +6,12 @@ Snapshot rafraîchi à chaque appel (reqHistoricalData endDateTime="") :
 Colonnes Open, High, Low, Close, Volume, Bar_count, Average (même schéma
 qu'ibkr_hist.assemble) ; index ts en America/New_York.
 
+    from ibkr_realtime import get_realtime
+    df = get_realtime()                 # SPX, 1 min, 09:30 -> maintenant (volume SPY)
+    df = get_realtime("ES")             # future : 00:00 -> maintenant
+    df = get_realtime("SPY", "5 mins")  # autre taille de chandelle
+
     from ibkr_realtime import fetch_today
-    df = fetch_today("SPY")        # 09:30 -> maintenant
-    df = fetch_today("SPX")        # volume SPY joint automatiquement (indice non négocié)
     df = fetch_today("ES", with_history=True)   # + historique concaténé (IBKR_HIST)
 
 CLI : python -m ibkr_realtime SPY --port 7496 --account U22094866
@@ -25,15 +28,17 @@ import pandas as pd
 try:
     from ibkr_hist.assemble import assemble_symbol
     from ibkr_hist.client import ContractError, IBHistoricalClient
-    from ibkr_hist.config import IBConfig, PaceConfig
+    from ibkr_hist.config import CHUNK_BY_BAR, IBConfig, PaceConfig
     from ibkr_hist.contracts import SymbolSpec, resolve
+    from ibkr_hist.downloader import FUT_DURATION_BUMP
     from ibkr_hist.futures import front_month, list_contracts, spec_for
     from ibkr_hist.storage import BAR_COLS, empty_bars
 except ImportError:      # importé comme ibkr.ibkr_realtime depuis src/
     from ibkr.ibkr_hist.assemble import assemble_symbol
     from ibkr.ibkr_hist.client import ContractError, IBHistoricalClient
-    from ibkr.ibkr_hist.config import IBConfig, PaceConfig
+    from ibkr.ibkr_hist.config import CHUNK_BY_BAR, IBConfig, PaceConfig
     from ibkr.ibkr_hist.contracts import SymbolSpec, resolve
+    from ibkr.ibkr_hist.downloader import FUT_DURATION_BUMP
     from ibkr.ibkr_hist.futures import front_month, list_contracts, spec_for
     from ibkr.ibkr_hist.storage import BAR_COLS, empty_bars
 
@@ -52,7 +57,8 @@ DEFAULT_VOLUME_PROXY = {"SPX": "SPY"}
 
 
 def _session_params(spec: SymbolSpec, today: pd.Timestamp,
-                    session_start: str | None) -> tuple[pd.Timestamp, bool, str]:
+                    session_start: str | None,
+                    bar_size: str) -> tuple[pd.Timestamp, bool, str]:
     is_fut = spec.kind in ("future", "contfuture")
     if session_start:
         t = pd.Timestamp(session_start)          # "HH:MM" ou "HH:MM:SS"
@@ -60,16 +66,19 @@ def _session_params(spec: SymbolSpec, today: pd.Timestamp,
     else:
         start_ny = today if is_fut else today + pd.Timedelta(hours=9, minutes=30)
     use_rth = not is_fut and session_start is None
-    # durée comptée en SÉANCES chez IBKR : 2 couvre minuit NY même après 18:00
-    duration = "2 D" if (is_fut or not use_rth) else "1 D"
+    # durée comptée en SÉANCES chez IBKR : on bump pour couvrir minuit NY (futures)
+    # ou la session étendue (useRTH=False), même après 18:00
+    base = CHUNK_BY_BAR.get(bar_size, "1 D")
+    duration = FUT_DURATION_BUMP.get(base, base) if (is_fut or not use_rth) else base
     return start_ny, use_rth, duration
 
 
 def _fetch_session(client: IBHistoricalClient, spec: SymbolSpec,
-                   session_start: str | None = None) -> tuple[pd.DataFrame, SymbolSpec]:
-    """Barres 1 min du jour (NY, minuscules BAR_COLS) + spec résolue (front-month si continu)."""
+                   session_start: str | None = None,
+                   bar_size: str = "1 min") -> tuple[pd.DataFrame, SymbolSpec]:
+    """Barres du jour (NY, minuscules BAR_COLS) + spec résolue (front-month si continu)."""
     today = pd.Timestamp.now(tz=NY).normalize()
-    start_ny, use_rth, duration = _session_params(spec, today, session_start)
+    start_ny, use_rth, duration = _session_params(spec, today, session_start, bar_size)
     if spec.kind == "contfuture":
         # contrat daté front-month : volume réel, pas de quirks CONTFUT
         contracts = list_contracts(client.ib, spec.symbol, spec.exchange)
@@ -77,9 +86,9 @@ def _fetch_session(client: IBHistoricalClient, spec: SymbolSpec,
             raise ContractError(f"Aucune échéance IBKR pour {spec.symbol}")
         spec = spec_for(front_month(contracts), spec.what_to_show)
     spec, contract = client.qualify(spec)
-    log.info("%s : %s -> barres depuis %s (RTH=%s, durée=%s)", spec.raw,
-             contract.localSymbol or contract.symbol, start_ny, use_rth, duration)
-    df = client.fetch(contract, end=None, duration=duration, bar_size="1 min",
+    log.info("%s : %s -> barres %s depuis %s (RTH=%s, durée=%s)", spec.raw,
+             contract.localSymbol or contract.symbol, bar_size, start_ny, use_rth, duration)
+    df = client.fetch(contract, end=None, duration=duration, bar_size=bar_size,
                       what_to_show=spec.what_to_show, use_rth=use_rth)
     if df.empty:
         return empty_bars(), spec
@@ -88,12 +97,13 @@ def _fetch_session(client: IBHistoricalClient, spec: SymbolSpec,
 
 
 def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
+                bar_size: str = "1 min",
                 session_start: str | None = None,
                 with_history: bool = False, data_dir: str = IBKR_HIST,
                 volume_from: str | None = None,
                 pace_cfg: PaceConfig | None = None,
                 client: IBHistoricalClient | None = None) -> pd.DataFrame:
-    """Barres 1 min du jour même (NY), de session_start à maintenant.
+    """Barres du jour même (NY), de session_start à maintenant (taille bar_size).
 
     session_start : "HH:MM" NY ; défaut 09:30 pour actions/indices, 00:00 pour
     les futures. with_history : concatène l'historique du cache (assemble_symbol
@@ -116,9 +126,9 @@ def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
     try:
         if owns_client:
             client.connect()
-        out, spec = _fetch_session(client, spec, session_start)
+        out, spec = _fetch_session(client, spec, session_start, bar_size)
         if volume_from and not out.empty:
-            vdf, _ = _fetch_session(client, resolve(volume_from))
+            vdf, _ = _fetch_session(client, resolve(volume_from), bar_size=bar_size)
             if vdf.empty:
                 log.warning("Volume %s : aucune barre aujourd'hui -> NaN", volume_from)
             out = out.copy()
@@ -133,14 +143,14 @@ def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
 
     if with_history:
         try:
-            hist = assemble_symbol(spec.symbol, data_dir, bar_size="1 min", tz=NY,
+            hist = assemble_symbol(spec.symbol, data_dir, bar_size=bar_size, tz=NY,
                                    volume_from=volume_from or None)
         except FileNotFoundError:
             if volume_from:
                 log.warning("Historique de %s absent -> volume historique non joint",
                             volume_from)
                 try:
-                    hist = assemble_symbol(spec.symbol, data_dir, bar_size="1 min", tz=NY)
+                    hist = assemble_symbol(spec.symbol, data_dir, bar_size=bar_size, tz=NY)
                 except FileNotFoundError:
                     hist = None
             else:
@@ -162,11 +172,39 @@ def fetch_today(symbol: str, ib_cfg: IBConfig | None = None, *,
     return out
 
 
+def get_realtime(symbol: str = "SPX", bar_size: str = "1 min",
+                 ib_cfg: IBConfig | None = None, *,
+                 session_start: str | None = None,
+                 volume_from: str | None = None,
+                 pace_cfg: PaceConfig | None = None,
+                 client: IBHistoricalClient | None = None) -> pd.DataFrame:
+    """Valeurs temps réel du jour même pour un ticker (défaut SPX, chandelle 1 min).
+
+    Snapshot rafraîchi à chaque appel, SANS historique (pour l'historique + jour,
+    voir fetch_today(with_history=True)). Index ts en America/New_York, colonnes
+    Open, High, Low, Close, Volume, Bar_count, Average.
+    Actions/indices depuis 09:30 NY ; futures depuis minuit NY.
+    volume_from : défaut SPY pour SPX (indice non négocié) ; "" pour désactiver.
+    ib_cfg : IBConfig(port=..., account=..., client_id=...) ; défaut port 7496,
+    clientId 22. client : connexion IBHistoricalClient existante à réutiliser.
+
+        from ibkr_realtime import get_realtime
+        df = get_realtime()                # SPX 1 min du jour, volume SPY
+        df = get_realtime("ES")            # E-mini S&P, depuis minuit NY
+        df = get_realtime("SPY", "5 mins")
+    """
+    return fetch_today(symbol, ib_cfg, bar_size=bar_size,
+                       session_start=session_start, volume_from=volume_from,
+                       pace_cfg=pace_cfg, client=client)
+
+
 def _main(argv=None) -> int:
     p = argparse.ArgumentParser(
         prog="python -m ibkr_realtime",
-        description="Barres 1 min du jour même en heure de New York (snapshot IBKR).")
-    p.add_argument("symbol", help="SPY, SPX, ES, NQ... ou future:ES:20270319")
+        description="Barres du jour même en heure de New York (snapshot IBKR).")
+    p.add_argument("symbol", nargs="?", default="SPX",
+                   help="SPX (défaut), SPY, ES, NQ... ou future:ES:20270319")
+    p.add_argument("--bar", default="1 min", help="taille de chandelle (défaut '1 min')")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7496)
     p.add_argument("--account", default="")
@@ -183,14 +221,15 @@ def _main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
     cfg = IBConfig(host=args.host, port=args.port, account=args.account,
                    client_id=args.client_id)
-    df = fetch_today(args.symbol, cfg, session_start=args.session_start,
+    df = fetch_today(args.symbol, cfg, bar_size=args.bar, session_start=args.session_start,
                      with_history=args.with_history, data_dir=args.data_dir,
                      volume_from=args.volume_from)
     if df.empty:
         print(f"{args.symbol} : aucune barre aujourd'hui "
               f"(marché fermé ou avant l'ouverture ?)")
         return 0
-    print(f"\n{args.symbol} : {len(df)} barres, {df.index.min()} -> {df.index.max()}")
+    print(f"\n{args.symbol} [{args.bar}] : {len(df)} barres, "
+          f"{df.index.min()} -> {df.index.max()}")
     print(df.head(3))
     print(df.tail(3))
     return 0
