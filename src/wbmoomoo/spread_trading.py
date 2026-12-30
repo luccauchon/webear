@@ -38,9 +38,10 @@ Convention de prix des combos moomoo: le prix net est SIGNÉ (négatif = crédit
 on reçoit; positif = débit, on paie). `sell_credit_spread` accepte un crédit
 POSITIF (ex. 0.50 = 50$ par spread) et le convertit en interne (price = -crédit).
 Vérifié via get_option_strategy_analysis: pour un credit spread CALL 7000/7005 de
-crédit net +4.65 (max_profit=465), le prix mid du combo vaut -4.65. Le paper ne
-permettant pas de placer un combo, confirmez avec un petit ordre réel non
-exécutable (puis annulé) avant de vous y fier en production.
+crédit net +4.65 (max_profit=465), le prix mid du combo vaut -4.65. Confirmé en
+conditions réelles (2026-12-30): put spread 6800/6795 placé avec price=-0.4 (crédit
+0.4) accepté comme ordre SPREAD (SELL 6800P / BUY 6795P), non exécuté puis annulé
+(CANCELLED_ALL, dealt_qty=0).
 """
 
 from __future__ import annotations
