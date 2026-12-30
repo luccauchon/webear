@@ -952,31 +952,7 @@ def optimize_filters(prices, n_trials: int = 1000, n_splits: int = 5,
             "median_penalty": median_penalty, "target_lead": target_lead}
 
 
-# ----------------------------------------------------------------------
-# CLI demo (no trades, like the Zorro script): figures unless --no-plot,
-# explained 7-point report with --full-details, Optuna search with --optimize
-# ----------------------------------------------------------------------
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Ehlers Frequency Predictor demo")
-    ap.add_argument("--no-plot", action="store_true",
-                    help="skip all matplotlib figures (console output only)")
-    ap.add_argument("--full-details", action="store_true",
-                    help="print the explained 7-point report with live values at the end")
-    ap.add_argument("--optimize", action="store_true",
-                    help="Optuna search of lp_period/phase_shift/hp_period: TSCV on "
-                         "the train fraction (--train-ratio), rest as test; best params used below")
-    ap.add_argument("--train-ratio", type=float, default=0.85, metavar="R",
-                    help="train fraction of the series (0-1, or percent 1-100); the "
-                         "remainder is the held-out test (default 0.85)")
-    ap.add_argument("--verbose", action="store_true",
-                    help="show the Optuna progress bar during --optimize")
-    ap.add_argument("--realtime", action="store_true",
-                    help="append realtime bars via factory_load_data(_args={'realtime': True})")
-    ap.add_argument("--optimize-target-lead", type=int, default=1, metavar="T",
-                    help="target lead in bars for --optimize: objective maximizes "
-                         "frac(lead>=T) centered on median T, and sets the projection "
-                         "horizon to T (default 1)")
-    args = ap.parse_args()
+def entry(args):
     if args.optimize_target_lead < 1:
         ap.error("--optimize-target-lead must be >= 1")
     train_frac = args.train_ratio / 100.0 if args.train_ratio > 1 else args.train_ratio
@@ -1105,3 +1081,64 @@ if __name__ == "__main__":
         print()
         print(full_details_report(prices, df, ana, proj, causal_ok, fast_diff,
                                   target_lead=T, **params))
+
+    return {
+        "target_lead": T,
+        "params": dict(params),
+        "params_source": "optimized" if opt is not None else "default",
+        "train_ratio": train_frac,
+        "optimize": None if opt is None else {
+            "n_trials": opt["n_trials"], "n_splits": opt["n_splits"],
+            "n_train": opt["n_train"], "target_lead": opt["target_lead"],
+            "median_penalty": opt["median_penalty"],
+            "train_score": opt["train_score"], "test_score": opt["test_score"],
+            "test_default_score": opt["test_default_score"],
+            "best_params": dict(opt["params"]),
+        },
+        "side_by_side": {
+            "train": {"pct": tr_pct, "frac_ge_target": f_tr, "n": len(tl_tr)},
+            "test": {"pct": 100.0 - tr_pct, "frac_ge_target": f_te, "n": len(tl_te)},
+            "full": {"frac_ge_target": f_fu, "n": len(tl)},
+        },
+        "projection": {
+            "lead_bars": proj["lead_bars"],
+            "lead_source": lead_src,
+            "values": {f"t+{k}": v for k, v in proj["values"].items()},
+            "slope": proj["slope"],
+            "bias": proj["bias"],
+            "action": proj["action"],
+            "cur_cycle": proj["cur_cycle"],
+            "delta": proj["delta"],
+            "close": proj["close"],
+        },
+        "causal": causal_ok,
+        "loop_vs_vectorised": fast_diff,
+    }
+
+
+# ----------------------------------------------------------------------
+# CLI demo (no trades, like the Zorro script): figures unless --no-plot,
+# explained 7-point report with --full-details, Optuna search with --optimize
+# ----------------------------------------------------------------------
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Ehlers Frequency Predictor demo")
+    ap.add_argument("--no-plot", action="store_true",
+                    help="skip all matplotlib figures (console output only)")
+    ap.add_argument("--full-details", action="store_true",
+                    help="print the explained 7-point report with live values at the end")
+    ap.add_argument("--optimize", action="store_true",
+                    help="Optuna search of lp_period/phase_shift/hp_period: TSCV on "
+                         "the train fraction (--train-ratio), rest as test; best params used below")
+    ap.add_argument("--train-ratio", type=float, default=0.85, metavar="R",
+                    help="train fraction of the series (0-1, or percent 1-100); the "
+                         "remainder is the held-out test (default 0.85)")
+    ap.add_argument("--verbose", action="store_true",
+                    help="show the Optuna progress bar during --optimize")
+    ap.add_argument("--realtime", action="store_true",
+                    help="append realtime bars via factory_load_data(_args={'realtime': True})")
+    ap.add_argument("--optimize-target-lead", type=int, default=1, metavar="T",
+                    help="target lead in bars for --optimize: objective maximizes "
+                         "frac(lead>=T) centered on median T, and sets the projection "
+                         "horizon to T (default 1)")
+    args = ap.parse_args()
+    entry(args=args)
