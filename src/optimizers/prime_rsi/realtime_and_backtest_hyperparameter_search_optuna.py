@@ -150,6 +150,8 @@ from numba import njit
 import pandas as pd
 import pandas_ta as ta
 import numpy as np
+import talib
+from collections import OrderedDict
 from utils import get_next_step
 from fetchers.data_factory import factory_load_data
 import pickle
@@ -285,6 +287,116 @@ def _aggregate_confluence(df, cols, min_confluence):
     return mat.sum(axis=1) >= min_confluence
 
 
+@njit(cache=True)
+def _rolling_min(x, window):
+    """Exact equivalent of pd.Series(x).rolling(window).min() (min_periods=window), NaN-aware, O(n)."""
+    n = x.shape[0]
+    out = np.full(n, np.nan)
+    nan_cnt = np.zeros(n + 1, np.int64)
+    for i in range(n):
+        nan_cnt[i + 1] = nan_cnt[i] + (0 if x[i] == x[i] else 1)
+    dq = np.empty(n, np.int64)
+    head = 0
+    tail = 0
+    for i in range(n):
+        xi = x[i]
+        if xi == xi:
+            while tail > head and x[dq[tail - 1]] >= xi:
+                tail -= 1
+            dq[tail] = i
+            tail += 1
+        while tail > head and dq[head] <= i - window:
+            head += 1
+        if i >= window - 1 and (nan_cnt[i + 1] - nan_cnt[i - window + 1]) == 0:
+            out[i] = x[dq[head]]
+    return out
+
+
+@njit(cache=True)
+def _rolling_max(x, window):
+    """Exact equivalent of pd.Series(x).rolling(window).max() (min_periods=window), NaN-aware, O(n)."""
+    n = x.shape[0]
+    out = np.full(n, np.nan)
+    nan_cnt = np.zeros(n + 1, np.int64)
+    for i in range(n):
+        nan_cnt[i + 1] = nan_cnt[i] + (0 if x[i] == x[i] else 1)
+    dq = np.empty(n, np.int64)
+    head = 0
+    tail = 0
+    for i in range(n):
+        xi = x[i]
+        if xi == xi:
+            while tail > head and x[dq[tail - 1]] <= xi:
+                tail -= 1
+            dq[tail] = i
+            tail += 1
+        while tail > head and dq[head] <= i - window:
+            head += 1
+        if i >= window - 1 and (nan_cnt[i + 1] - nan_cnt[i - window + 1]) == 0:
+            out[i] = x[dq[head]]
+    return out
+
+
+def _shift1(a):
+    """numpy equivalent of Series.shift(1): NaN-padded lag-1 array."""
+    out = np.full_like(a, np.nan)
+    out[1:] = a[:-1]
+    return out
+
+
+def _shift_n(a, n):
+    """numpy equivalent of Series.shift(n): NaN-padded lag-n array."""
+    out = np.full_like(a, np.nan)
+    if 0 < n < a.shape[0]:
+        out[n:] = a[:-n]
+    return out
+
+
+def _stoch_numpy(high, low, close, k, d, smooth_k):
+    """
+    Exact numpy replica of pandas_ta.stoch (both code paths), returning (stoch_k, stoch_d)
+    as full-length arrays aligned to the input. smooth_k>2 uses talib.STOCH directly;
+    smooth_k<=2 replicates the rolling-min/max + non_zero_range + SMA-trimming path.
+    """
+    n = close.shape[0]
+    if smooth_k > 2:
+        return talib.STOCH(high, low, close, k, d, 0, d, 0)
+    ll = _rolling_min(low, k)
+    hh = _rolling_max(high, k)
+    diff = hh - ll
+    if np.any(diff == 0):  # non_zero_range: add epsilon to the WHOLE series if any zero exists
+        diff = diff + np.finfo(np.float64).eps
+    stoch = 100.0 * (close - ll) / diff
+    fvi = k - 1  # first valid index of stoch
+    if smooth_k == 1:
+        stoch_k = stoch
+        stochk_fvi = fvi
+    else:
+        stoch_k = np.full(n, np.nan)
+        stoch_k[fvi:] = talib.SMA(stoch[fvi:], smooth_k)
+        stochk_fvi = fvi + (smooth_k - 1)
+    stoch_d = np.full(n, np.nan)
+    stoch_d[stochk_fvi:] = talib.SMA(stoch_k[stochk_fvi:], d)
+    return stoch_k, stoch_d
+
+
+# LRU cache of computed setup arrays across Optuna trials (keyed by data + indicator params).
+# Trials that differ only in confluence thresholds / use-flags reuse the same setups.
+_INDICATOR_CACHE = OrderedDict()
+_INDICATOR_CACHE_MAX = 64
+
+# LRU cache of price/ATR arrays (depend only on the data, not on trial params).
+_DATA_CACHE = OrderedDict()
+_DATA_CACHE_MAX = 8
+
+
+def _aggregate_from_store(store, cols, min_confluence, n_rows):
+    if len(cols) == 0:
+        return np.zeros(n_rows, dtype=bool)
+    mat = np.column_stack([store[c[0]] for c in cols])
+    return mat.sum(axis=1) >= min_confluence
+
+
 # Order matches the strategy functions' write order so the dataframe schema is unchanged.
 _INDICATOR_COLUMNS = [
     'RSI', 'RSI_EMA_10', 'SMA_50',
@@ -373,89 +485,101 @@ def preallocate_indicator_columns(df, ticker):
 # ORIGINAL STRATEGY FUNCTIONS (Unchanged)
 # ==============================================================================
 def calculate_fibonacci_confluence(df, close_col, high_col, low_col, rsi_col, ticker, lookback, rsi_midline):
-    swing_high = df[high_col].rolling(window=lookback).max()
-    swing_low = df[low_col].rolling(window=lookback).min()
+    high = df[high_col].to_numpy(dtype=np.float64)
+    low = df[low_col].to_numpy(dtype=np.float64)
+    close = df[close_col].to_numpy(dtype=np.float64)
+    rsi = df[rsi_col].to_numpy(dtype=np.float64)
+
+    swing_high = _rolling_max(high, lookback)
+    swing_low = _rolling_min(low, lookback)
     diff = swing_high - swing_low
+    fib_50 = swing_high - 0.5 * diff
+    fib_618 = swing_high - 0.618 * diff
+    golden = (close <= fib_50) & (close >= fib_618)
+    rsi_prev = _shift1(rsi)
+    fib_buy = golden & (rsi_prev < rsi_midline) & (rsi > rsi_midline)
 
     fib_50_col = ('Fib_50', ticker)
     Fib_618_col = ('Fib_618', ticker)
-    df[fib_50_col] = swing_high - 0.5 * diff
-    df[Fib_618_col] = swing_high - 0.618 * diff
-
     golden_zone_col = ('In_Golden_Zone', ticker)
-    df[golden_zone_col] = (df[close_col] <= df[fib_50_col]) & (df[close_col] >= df[Fib_618_col])
-
     strategy_Fib_RSI_Buy_col = ('Strategy_Fib_RSI_Buy', ticker)
-    df[strategy_Fib_RSI_Buy_col] = df[golden_zone_col] & \
-                                   (df[rsi_col].shift(1) < rsi_midline) & \
-                                   (df[rsi_col] > rsi_midline)
+    df[fib_50_col] = fib_50
+    df[Fib_618_col] = fib_618
+    df[golden_zone_col] = golden
+    df[strategy_Fib_RSI_Buy_col] = fib_buy
     return df, strategy_Fib_RSI_Buy_col
 
 
 def implement_rsi_strategies(df, close_col, ticker, rsi_length, rsi_ema_10, sma_50, rsi_midline, rsi_oversold, rsi_overbought):
+    close = df[close_col].to_numpy(dtype=np.float64)
+    rsi = talib.RSI(close, rsi_length)
+    rsi_ema = talib.EMA(rsi, rsi_ema_10)
+    sma = talib.SMA(close, sma_50)
+    rsi_prev = _shift1(rsi)
+    rsi_ema_prev = _shift1(rsi_ema)
+    sma_prev = _shift1(sma)
+
+    pullback_buy = (close > sma) & (rsi_prev < rsi_midline) & (rsi > rsi_midline)
+    pullback_sell = (close < sma) & (rsi_prev > rsi_midline) & (rsi < rsi_midline)
+    ema_cross_buy = (rsi_prev < rsi_ema_prev) & (rsi > rsi_ema) & (rsi < rsi_oversold)
+    ema_cross_sell = (rsi_prev > rsi_ema_prev) & (rsi < rsi_ema) & (rsi > rsi_overbought)
+    ma_conf_buy = (close > sma) & (sma > sma_prev) & (rsi > rsi_ema) & (rsi_prev < rsi_ema_prev)
+
     rsi_col = ('RSI', ticker)
-    df[rsi_col] = safe_ta_indicator(ta.rsi, df[close_col], length=rsi_length)
-
     rsi_ema_10_col = ('RSI_EMA_10', ticker)
-    df[rsi_ema_10_col] = safe_ta_indicator(ta.ema, df[rsi_col], length=rsi_ema_10)
-
     sma_50_col = ('SMA_50', ticker)
-    df[sma_50_col] = safe_ta_indicator(ta.sma, df[close_col], length=sma_50)
-
     Setup_Pullback_50_Buy_col = ('Setup_Pullback_50_Buy', ticker)
-    df[Setup_Pullback_50_Buy_col] = (df[close_col] > df[sma_50_col]) & \
-                                    (df[rsi_col].shift(1) < rsi_midline) & \
-                                    (df[rsi_col] > rsi_midline)
-
     Setup_Pullback_50_Sell_col = ('Setup_Pullback_50_Sell', ticker)
-    df[Setup_Pullback_50_Sell_col] = (df[close_col] < df[sma_50_col]) & \
-                                     (df[rsi_col].shift(1) > rsi_midline) & \
-                                     (df[rsi_col] < rsi_midline)
-
     Setup_EMA_Cross_Buy_col = ('Setup_EMA_Cross_Buy', ticker)
-    df[Setup_EMA_Cross_Buy_col] = (df[rsi_col].shift(1) < df[rsi_ema_10_col].shift(1)) & \
-                                  (df[rsi_col] > df[rsi_ema_10_col]) & \
-                                  (df[rsi_col] < rsi_oversold)
-
     Setup_EMA_Cross_Sell_col = ('Setup_EMA_Cross_Sell', ticker)
-    df[Setup_EMA_Cross_Sell_col] = (df[rsi_col].shift(1) > df[rsi_ema_10_col].shift(1)) & \
-                                   (df[rsi_col] < df[rsi_ema_10_col]) & \
-                                   (df[rsi_col] > rsi_overbought)
-
     Strategy_MA_Confluence_Buy_col = ('Strategy_MA_Confluence_Buy', ticker)
-    df[Strategy_MA_Confluence_Buy_col] = (df[close_col] > df[sma_50_col]) & \
-                                         (df[sma_50_col] > df[sma_50_col].shift(1)) & \
-                                         (df[rsi_col] > df[rsi_ema_10_col]) & \
-                                         (df[rsi_col].shift(1) < df[rsi_ema_10_col].shift(1))
+    df[rsi_col] = rsi
+    df[rsi_ema_10_col] = rsi_ema
+    df[sma_50_col] = sma
+    df[Setup_Pullback_50_Buy_col] = pullback_buy
+    df[Setup_Pullback_50_Sell_col] = pullback_sell
+    df[Setup_EMA_Cross_Buy_col] = ema_cross_buy
+    df[Setup_EMA_Cross_Sell_col] = ema_cross_sell
+    df[Strategy_MA_Confluence_Buy_col] = ma_conf_buy
 
     return df, rsi_col, Setup_Pullback_50_Buy_col, Setup_Pullback_50_Sell_col, Setup_EMA_Cross_Buy_col, Setup_EMA_Cross_Sell_col, Strategy_MA_Confluence_Buy_col
 
 
 def find_divergences(df, high_col, low_col, rsi_col, ticker, window):
+    high = df[high_col].to_numpy(dtype=np.float64)
+    low = df[low_col].to_numpy(dtype=np.float64)
+    rsi = df[rsi_col].to_numpy(dtype=np.float64)
+
+    price_low = _rolling_min(low, window)
+    price_high = _rolling_max(high, window)
+    rsi_low = _rolling_min(rsi, window)
+    rsi_high = _rolling_max(rsi, window)
+    pl_prev = _shift_n(price_low, window)
+    ph_prev = _shift_n(price_high, window)
+    rl_prev = _shift_n(rsi_low, window)
+    rh_prev = _shift_n(rsi_high, window)
+
+    reg_bull = (price_low < pl_prev) & (rsi_low > rl_prev)
+    reg_bear = (price_high > ph_prev) & (rsi_high < rh_prev)
+    hid_bull = (price_low > pl_prev) & (rsi_low < rl_prev)
+    hid_bear = (price_high < ph_prev) & (rsi_high > rh_prev)
+
     Price_Low_col = ('Price_Low', ticker)
-    df[Price_Low_col] = df[low_col].rolling(window=window).min()
     Price_High_col = ('Price_High', ticker)
-    df[Price_High_col] = df[high_col].rolling(window=window).max()
     RSI_Low_col = ('RSI_Low', ticker)
-    df[RSI_Low_col] = df[rsi_col].rolling(window=window).min()
     RSI_High_col = ('RSI_High', ticker)
-    df[RSI_High_col] = df[rsi_col].rolling(window=window).max()
-
     Regular_Bullish_Div_col = ('Regular_Bullish_Div', ticker)
-    df[Regular_Bullish_Div_col] = (df[Price_Low_col] < df[Price_Low_col].shift(window)) & \
-                                  (df[RSI_Low_col] > df[RSI_Low_col].shift(window))
-
     Regular_Bearish_Div_col = ('Regular_Bearish_Div', ticker)
-    df[Regular_Bearish_Div_col] = (df[Price_High_col] > df[Price_High_col].shift(window)) & \
-                                  (df[RSI_High_col] < df[RSI_High_col].shift(window))
-
     Hidden_Bullish_Div_col = ('Hidden_Bullish_Div', ticker)
-    df[Hidden_Bullish_Div_col] = (df[Price_Low_col] > df[Price_Low_col].shift(window)) & \
-                                 (df[RSI_Low_col] < df[RSI_Low_col].shift(window))
-
     Hidden_Bearish_Div_col = ('Hidden_Bearish_Div', ticker)
-    df[Hidden_Bearish_Div_col] = (df[Price_High_col] < df[Price_High_col].shift(window)) & \
-                                 (df[RSI_High_col] > df[RSI_High_col].shift(window))
+    df[Price_Low_col] = price_low
+    df[Price_High_col] = price_high
+    df[RSI_Low_col] = rsi_low
+    df[RSI_High_col] = rsi_high
+    df[Regular_Bullish_Div_col] = reg_bull
+    df[Regular_Bearish_Div_col] = reg_bear
+    df[Hidden_Bullish_Div_col] = hid_bull
+    df[Hidden_Bearish_Div_col] = hid_bear
 
     return df, Regular_Bullish_Div_col, Regular_Bearish_Div_col, Hidden_Bullish_Div_col, Hidden_Bearish_Div_col
 
@@ -467,72 +591,68 @@ def implement_additional_strategies(df, close_col, high_col, low_col, volume_col
                                     stoch_k_period=14, stoch_d_period=3, stoch_smooth_k_period=1, stoch_oversold=20, stoch_overbought=80,
                                     vwap_window=50):
     # 1. MACD Crossovers
+    close = df[close_col].to_numpy(dtype=np.float64)
+    high = df[high_col].to_numpy(dtype=np.float64)
+    low = df[low_col].to_numpy(dtype=np.float64)
     try:
-        macd_df = ta.macd(df[close_col], fast=macd_fast, slow=macd_slow, signal=macd_signal)
-        if macd_df is not None and not macd_df.empty and macd_df.shape[1] >= 3:
-            macd_line = macd_df.iloc[:, 0]
-            signal_line = macd_df.iloc[:, 2]
-        else:
-            macd_line = pd.Series(np.nan, index=df.index)
-            signal_line = pd.Series(np.nan, index=df.index)
+        macd_line, signal_line, _ = talib.MACD(close, macd_fast, macd_slow, macd_signal)
     except Exception:
-        macd_line = pd.Series(np.nan, index=df.index)
-        signal_line = pd.Series(np.nan, index=df.index)
+        macd_line = np.full(len(df), np.nan)
+        signal_line = np.full(len(df), np.nan)
+    macd_prev = _shift1(macd_line)
+    signal_prev = _shift1(signal_line)
 
     macd_buy_col = ('Setup_MACD_Buy', ticker)
     macd_sell_col = ('Setup_MACD_Sell', ticker)
-    df[macd_buy_col] = ((macd_line.shift(1) < signal_line.shift(1)) & (macd_line > signal_line)).fillna(False).astype(bool)
-    df[macd_sell_col] = ((macd_line.shift(1) > signal_line.shift(1)) & (macd_line < signal_line)).fillna(False).astype(bool)
+    df[macd_buy_col] = (macd_prev < signal_prev) & (macd_line > signal_line)
+    df[macd_sell_col] = (macd_prev > signal_prev) & (macd_line < signal_line)
 
     # 2. Bollinger Band Bounces
+    # bb_std is applied to both bands; bb_upper/bb_lower are the true upper/lower bands.
+    # bb_buy = close bouncing up through the lower band; bb_sell = close bouncing down through the upper band.
     try:
-        bbands_df = ta.bbands(df[close_col], length=bb_length, std=bb_std)
-        if bbands_df is not None and not bbands_df.empty and bbands_df.shape[1] >= 3:
-            bb_upper = bbands_df.iloc[:, 0]
-            bb_lower = bbands_df.iloc[:, 2]
-        else:
-            bb_lower = pd.Series(np.nan, index=df.index)
-            bb_upper = pd.Series(np.nan, index=df.index)
+        bb_upper, _, bb_lower = talib.BBANDS(close, bb_length, bb_std, bb_std, 0)
     except Exception:
-        bb_lower = pd.Series(np.nan, index=df.index)
-        bb_upper = pd.Series(np.nan, index=df.index)
+        bb_upper = np.full(len(df), np.nan)
+        bb_lower = np.full(len(df), np.nan)
+    close_prev = _shift1(close)
+    bb_lower_prev = _shift1(bb_lower)
+    bb_upper_prev = _shift1(bb_upper)
 
     bb_buy_col = ('Setup_BB_Buy', ticker)
     bb_sell_col = ('Setup_BB_Sell', ticker)
-    df[bb_buy_col] = ((df[close_col].shift(1) < bb_lower.shift(1)) & (df[close_col] > bb_lower)).fillna(False).astype(bool)
-    df[bb_sell_col] = ((df[close_col].shift(1) > bb_upper.shift(1)) & (df[close_col] < bb_upper)).fillna(False).astype(bool)
+    df[bb_buy_col] = (close_prev < bb_lower_prev) & (close > bb_lower)
+    df[bb_sell_col] = (close_prev > bb_upper_prev) & (close < bb_upper)
 
     # 3. Volume Spikes
     vol_buy_col = ('Setup_Vol_Buy', ticker)
     vol_sell_col = ('Setup_Vol_Sell', ticker)
     if volume_col in df.columns and open_col in df.columns:
-        vol_sma = safe_ta_indicator(ta.sma, df[volume_col], length=vol_sma_length)
-        vol_spike = df[volume_col] > (vol_multiplier * vol_sma)
-        df[vol_buy_col] = (vol_spike & (df[close_col] > df[open_col])).fillna(False).astype(bool)
-        df[vol_sell_col] = (vol_spike & (df[close_col] < df[open_col])).fillna(False).astype(bool)
+        volume = df[volume_col].to_numpy(dtype=np.float64)
+        open_ = df[open_col].to_numpy(dtype=np.float64)
+        vol_sma = talib.SMA(volume, vol_sma_length)
+        vol_spike = volume > (vol_multiplier * vol_sma)
+        df[vol_buy_col] = vol_spike & (close > open_)
+        df[vol_sell_col] = vol_spike & (close < open_)
     else:
         df[vol_buy_col] = False
         df[vol_sell_col] = False
 
     # 4. Stochastic Oscillators
     try:
-        stoch_df = ta.stoch(df[high_col], df[low_col], df[close_col], k=stoch_k_period, d=stoch_d_period, smooth_k=stoch_smooth_k_period)
-        if stoch_df is not None and not stoch_df.empty and stoch_df.shape[1] >= 2:
-            stoch_k = stoch_df.iloc[:, 0]
-            stoch_d = stoch_df.iloc[:, 1]
-        else:
-            stoch_k = pd.Series(np.nan, index=df.index)
-            stoch_d = pd.Series(np.nan, index=df.index)
+        stoch_k, stoch_d = _stoch_numpy(high, low, close, stoch_k_period, stoch_d_period, stoch_smooth_k_period)
     except Exception:
-        stoch_k = pd.Series(np.nan, index=df.index)
-        stoch_d = pd.Series(np.nan, index=df.index)
+        stoch_k = np.full(len(df), np.nan)
+        stoch_d = np.full(len(df), np.nan)
+    stoch_k_prev = _shift1(stoch_k)
+    stoch_d_prev = _shift1(stoch_d)
 
     stoch_buy_col = ('Setup_Stoch_Buy', ticker)
     stoch_sell_col = ('Setup_Stoch_Sell', ticker)
-    df[stoch_buy_col] = ((stoch_k.shift(1) < stoch_d.shift(1)) & (stoch_k > stoch_d) & (stoch_k < stoch_oversold)).fillna(False).astype(bool)
-    df[stoch_sell_col] = ((stoch_k.shift(1) > stoch_d.shift(1)) & (stoch_k < stoch_d) & (stoch_k > stoch_overbought)).fillna(False).astype(bool)
+    df[stoch_buy_col] = (stoch_k_prev < stoch_d_prev) & (stoch_k > stoch_d) & (stoch_k < stoch_oversold)
+    df[stoch_sell_col] = (stoch_k_prev > stoch_d_prev) & (stoch_k < stoch_d) & (stoch_k > stoch_overbought)
 
-    # 5. VWAP Retests (Rolling)
+    # 5. VWAP Retests (Rolling) — kept on pandas rolling.sum for exact floating-point parity
     vwap_buy_col = ('Setup_VWAP_Buy', ticker)
     vwap_sell_col = ('Setup_VWAP_Sell', ticker)
     if volume_col in df.columns:
@@ -1728,72 +1848,93 @@ def optuna_objective(trial, _args, df_base, close_col, high_col, low_col, volume
         raise optuna.exceptions.TrialPruned()
 
     try:
-        # Compute indicators on the full df_base once per trial for efficiency
-        df = df_base.copy()
-        df, rsi_col, pullback_buy_col, pullback_sell_col, ema_cross_buy_col, ema_cross_sell_col, ma_conf_buy_col = \
-            implement_rsi_strategies(df, close_col, _args.ticker, rsi_length, rsi_signal_len, sma_len, rsi_midline, rsi_oversold, rsi_overbought)
-        df, reg_bull_div_col, reg_bear_div_col, hid_bull_div_col, hid_bear_div_col = \
-            find_divergences(df, high_col, low_col, rsi_col, _args.ticker, div_window)
-        df, fib_rsi_buy_col = calculate_fibonacci_confluence(df, close_col, high_col, low_col, rsi_col, _args.ticker, fib_lookback, rsi_midline)
+        # Price/ATR arrays depend only on the data: cache them across all trials.
+        close_prices = df_base[close_col].to_numpy()
+        data_fp = (_args.ticker, len(df_base), df_base.index[0], df_base.index[-1], float(np.sum(close_prices)))
+        data_cached = _DATA_CACHE.get(data_fp)
+        if data_cached is None:
+            high_prices = df_base[high_col].to_numpy()
+            low_prices = df_base[low_col].to_numpy()
+            atr_prices = compute_atr14(df_base, high_col, low_col, close_col).to_numpy()
+            _DATA_CACHE[data_fp] = (high_prices, low_prices, atr_prices)
+            if len(_DATA_CACHE) > _DATA_CACHE_MAX:
+                _DATA_CACHE.popitem(last=False)
+        else:
+            high_prices, low_prices, atr_prices = data_cached
 
-        # NEW STRATEGIES
-        macd_buy_col, macd_sell_col, bb_buy_col, bb_sell_col, vol_buy_col, vol_sell_col, stoch_buy_col, stoch_sell_col, vwap_buy_col, vwap_sell_col = \
-            implement_additional_strategies(df, close_col, high_col, low_col, volume_col, open_col, _args.ticker,
-                                            macd_fast=macd_fast, macd_slow=macd_slow, macd_signal=macd_signal,
-                                            bb_length=bb_length, bb_std=bb_std,
-                                            vol_sma_length=vol_sma_length, vol_multiplier=vol_multiplier,
-                                            stoch_k_period=stoch_k_period, stoch_d_period=stoch_d_period, stoch_smooth_k_period=stoch_smooth_k_period, stoch_oversold=stoch_oversold, stoch_overbought=stoch_overbought,
-                                            vwap_window=vwap_window)
+        # The setup arrays depend only on the indicator params + data (not on confluence/use-flags).
+        # Cache them across trials: trials differing only in confluence or strategy selection reuse them.
+        cache_key = data_fp + (rsi_length, rsi_signal_len, sma_len, fib_lookback, div_window,
+                     rsi_midline, rsi_oversold, rsi_overbought,
+                     macd_fast, macd_slow, macd_signal, bb_length, bb_std,
+                     vol_sma_length, vol_multiplier,
+                     stoch_k_period, stoch_d_period, stoch_smooth_k_period, stoch_oversold, stoch_overbought,
+                     vwap_window)
+        setup_store = _INDICATOR_CACHE.get(cache_key)
+        if setup_store is not None:
+            _INDICATOR_CACHE.move_to_end(cache_key)
+        else:
+            # Compute indicators on a working copy once; cache the resulting setup arrays.
+            df = df_base.copy()
+            df, rsi_col, pullback_buy_col, pullback_sell_col, ema_cross_buy_col, ema_cross_sell_col, ma_conf_buy_col = \
+                implement_rsi_strategies(df, close_col, _args.ticker, rsi_length, rsi_signal_len, sma_len, rsi_midline, rsi_oversold, rsi_overbought)
+            df, reg_bull_div_col, reg_bear_div_col, hid_bull_div_col, hid_bear_div_col = \
+                find_divergences(df, high_col, low_col, rsi_col, _args.ticker, div_window)
+            df, fib_rsi_buy_col = calculate_fibonacci_confluence(df, close_col, high_col, low_col, rsi_col, _args.ticker, fib_lookback, rsi_midline)
+            macd_buy_col, macd_sell_col, bb_buy_col, bb_sell_col, vol_buy_col, vol_sell_col, stoch_buy_col, stoch_sell_col, vwap_buy_col, vwap_sell_col = \
+                implement_additional_strategies(df, close_col, high_col, low_col, volume_col, open_col, _args.ticker,
+                                                macd_fast=macd_fast, macd_slow=macd_slow, macd_signal=macd_signal,
+                                                bb_length=bb_length, bb_std=bb_std,
+                                                vol_sma_length=vol_sma_length, vol_multiplier=vol_multiplier,
+                                                stoch_k_period=stoch_k_period, stoch_d_period=stoch_d_period, stoch_smooth_k_period=stoch_smooth_k_period, stoch_oversold=stoch_oversold, stoch_overbought=stoch_overbought,
+                                                vwap_window=vwap_window)
+            all_setup_cols = [pullback_buy_col, pullback_sell_col, ema_cross_buy_col, ema_cross_sell_col, ma_conf_buy_col,
+                              reg_bull_div_col, reg_bear_div_col, hid_bull_div_col, hid_bear_div_col, fib_rsi_buy_col,
+                              macd_buy_col, macd_sell_col, bb_buy_col, bb_sell_col, vol_buy_col, vol_sell_col,
+                              stoch_buy_col, stoch_sell_col, vwap_buy_col, vwap_sell_col]
+            setup_store = {c[0]: df[c].to_numpy() for c in all_setup_cols}
+            _INDICATOR_CACHE[cache_key] = setup_store
+            if len(_INDICATOR_CACHE) > _INDICATOR_CACHE_MAX:
+                _INDICATOR_CACHE.popitem(last=False)
 
-        # 0/1 triggers for strategy inclusion
+        # 0/1 triggers for strategy inclusion (setup column names are fixed)
         buy_cols = []
-        if use_pullback_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(pullback_buy_col)
-        if use_ema_cross_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(ema_cross_buy_col)
-        if use_ma_conf_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(ma_conf_buy_col)
-        if use_fib_rsi_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(fib_rsi_buy_col)
-        if use_reg_bull_div and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(reg_bull_div_col)
-        if use_hid_bull_div and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(hid_bull_div_col)
-        if use_macd_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(macd_buy_col)
-        if use_bb_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(bb_buy_col)
-        if use_vol_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(vol_buy_col)
-        if use_stoch_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(stoch_buy_col)
-        if use_vwap_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(vwap_buy_col)
+        if use_pullback_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Setup_Pullback_50_Buy', _args.ticker))
+        if use_ema_cross_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Setup_EMA_Cross_Buy', _args.ticker))
+        if use_ma_conf_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Strategy_MA_Confluence_Buy', _args.ticker))
+        if use_fib_rsi_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Strategy_Fib_RSI_Buy', _args.ticker))
+        if use_reg_bull_div and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Regular_Bullish_Div', _args.ticker))
+        if use_hid_bull_div and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Hidden_Bullish_Div', _args.ticker))
+        if use_macd_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Setup_MACD_Buy', _args.ticker))
+        if use_bb_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Setup_BB_Buy', _args.ticker))
+        if use_vol_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Setup_Vol_Buy', _args.ticker))
+        if use_stoch_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Setup_Stoch_Buy', _args.ticker))
+        if use_vwap_buy and _args.optimize_target in ['buy_wr', 'combined_wr']: buy_cols.append(('Setup_VWAP_Buy', _args.ticker))
 
         sell_cols = []
-        if use_pullback_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(pullback_sell_col)
-        if use_ema_cross_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(ema_cross_sell_col)
-        if use_reg_bear_div and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(reg_bear_div_col)
-        if use_hid_bear_div and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(hid_bear_div_col)
-        if use_macd_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(macd_sell_col)
-        if use_bb_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(bb_sell_col)
-        if use_vol_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(vol_sell_col)
-        if use_stoch_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(stoch_sell_col)
-        if use_vwap_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(vwap_sell_col)
-
-        buy_sig_col = ('Signal_Buy', _args.ticker)
-        sell_sig_col = ('Signal_Sell', _args.ticker)
+        if use_pullback_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Setup_Pullback_50_Sell', _args.ticker))
+        if use_ema_cross_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Setup_EMA_Cross_Sell', _args.ticker))
+        if use_reg_bear_div and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Regular_Bearish_Div', _args.ticker))
+        if use_hid_bear_div and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Hidden_Bearish_Div', _args.ticker))
+        if use_macd_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Setup_MACD_Sell', _args.ticker))
+        if use_bb_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Setup_BB_Sell', _args.ticker))
+        if use_vol_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Setup_Vol_Sell', _args.ticker))
+        if use_stoch_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Setup_Stoch_Sell', _args.ticker))
+        if use_vwap_sell and _args.optimize_target in ['sell_wr', 'combined_wr']: sell_cols.append(('Setup_VWAP_Sell', _args.ticker))
 
         # Aggregate signals based on minimum confluence required to narrow down quantity
-        df[buy_sig_col] = _aggregate_confluence(df, buy_cols, min_buy_confluence)
-        df[sell_sig_col] = _aggregate_confluence(df, sell_cols, min_sell_confluence)
+        n_rows = len(df_base)
+        buy_sig_arr = _aggregate_from_store(setup_store, buy_cols, min_buy_confluence, n_rows)
+        sell_sig_arr = _aggregate_from_store(setup_store, sell_cols, min_sell_confluence, n_rows)
 
         cooldown_bars = getattr(_args, 'cooldown_bars', 0)
-        buy_sig_arr = df[buy_sig_col].to_numpy()
-        sell_sig_arr = df[sell_sig_col].to_numpy()
         if cooldown_bars > 0:
             buy_sig_arr = apply_cooldown(buy_sig_arr, cooldown_bars)
             sell_sig_arr = apply_cooldown(sell_sig_arr, cooldown_bars)
-            df[buy_sig_col] = buy_sig_arr
-            df[sell_sig_col] = sell_sig_arr
 
         buy_positions = np.where(buy_sig_arr)[0]
         sell_positions = np.where(sell_sig_arr)[0]
 
-        # Price/ATR arrays extracted once per trial; folds are evaluated on position ranges
-        close_prices = df[close_col].to_numpy()
-        high_prices = df[high_col].to_numpy()
-        low_prices = df[low_col].to_numpy()
-        atr_prices = compute_atr14(df, high_col, low_col, close_col).to_numpy()
         lookahead = _args.lookahead_bars
         touched = _args.method == 'touched'
 
@@ -1811,7 +1952,7 @@ def optuna_objective(trial, _args, df_base, close_col, high_col, low_col, volume
         fold_scores = []
 
         # Evaluate score across all chronological passes
-        for train_index, test_index in tscv.split(df):
+        for train_index, test_index in tscv.split(df_base):
             lo, hi = int(test_index[0]), int(test_index[-1]) + 1
 
             # Win rates for the signals occurring in the test fold (numba kernel, no df mutation)
@@ -2154,7 +2295,7 @@ def entry(args):
         if df_val is not None:
             if args.verbose: print(f"   🔄 Optimizing on TRAINING set only (test held out)")
 
-        n_startup_trials = max(99, min(10000, int(0.001 * args.n_trials)))
+        n_startup_trials = max(9999, min(10000, int(0.001 * args.n_trials)))
         if args.verbose: print(f"Starting Optuna optimization with TimeSeriesSplit and {n_startup_trials} random trials...")
         sampler = optuna.samplers.TPESampler(
             seed=42,
