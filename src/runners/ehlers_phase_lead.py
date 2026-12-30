@@ -587,7 +587,48 @@ def plot_predictor(df: pd.DataFrame, last: int = 250,
     plt.show()
 
 
-def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150,
+def _attach_hover(fig, axes, traces):
+    """Interactive hover tooltip: date + each trace's value at the nearest bar.
+
+    traces = list of (label, x_index, values); each trace may have its own x
+    (e.g. a shifted predictor). Works on any interactive backend; a no-op on
+    Agg (static PNG). The tooltip is a figure-level text box so it stays
+    correct even when hovering a twinx secondary axis.
+    """
+    import matplotlib.dates as mdates
+
+    prepared = []
+    for label, xi, vals in traces:
+        xs = (mdates.date2num(xi) if isinstance(xi, pd.DatetimeIndex)
+              else np.asarray(xi, dtype=float))
+        prepared.append((label, xs, np.asarray(vals, dtype=float), xi))
+    txt = fig.text(0.0, 0.0, "", fontsize=8, va="bottom", ha="left",
+                   bbox=dict(fc="white", alpha=0.9, ec="grey"), visible=False)
+
+    def on_move(event):
+        if event.inaxes not in axes or event.xdata is None:
+            if txt.get_visible():
+                txt.set_visible(False)
+                fig.canvas.draw_idle()
+            return
+        lines = []
+        for j, (label, xs, vals, xi) in enumerate(prepared):
+            i = int(np.argmin(np.abs(xs - event.xdata)))
+            if j == 0:
+                d0 = xi[i]
+                lines.append(f"{d0:%Y-%m-%d}" if hasattr(d0, "strftime") else str(d0))
+            v = vals[i]
+            lines.append(f"{label}: {v:.2f}" if np.isfinite(v) else f"{label}: n/a")
+        txt.set_text("\n".join(lines))
+        fx, fy = fig.transFigure.inverted().transform((event.x, event.y))
+        txt.set_position((fx + 0.012, fy + 0.012))
+        txt.set_visible(True)
+        fig.canvas.draw_idle()
+
+    fig.canvas.mpl_connect("motion_notify_event", on_move)
+
+
+def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 20,
                             analysis: dict | None = None,
                             title: str = "Predictor vs Filtered Cycle (InPhase)",
                             save_path: str | None = None,
@@ -659,6 +700,9 @@ def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150,
     h1, l1 = ax1.get_legend_handles_labels()
     h2, l2 = ax1_twin.get_legend_handles_labels()
     ax1.legend(h1 + h2, l1 + l2, loc="upper left", ncol=3)
+    _attach_hover(fig, [ax1, ax1_twin],
+                  [("Filtered Cycle", x, ip_d), ("Predictor", x, pr_d),
+                   ("SPX", x, px_d)])
 
     for kind, p, t in analysis["tp_pairs"]:
         gp, gt = off + p, off + t
@@ -743,7 +787,7 @@ def next_bars_projection(df: pd.DataFrame, ahead: int = 2,
             "bias": bias, "action": action}
 
 
-def plot_next_bars_decision(df: pd.DataFrame, history: int = 10, ahead: int = 2,
+def plot_next_bars_decision(df: pd.DataFrame, history: int = 40, ahead: int = 2,
                             project_bars: float | None = None,
                             save_path: str | None = None,
                             title: str = "Next-bars decision view"):
@@ -793,6 +837,10 @@ def plot_next_bars_decision(df: pd.DataFrame, history: int = 10, ahead: int = 2,
     fig.tight_layout(rect=(0, 0.13, 1, 1))
     fig.text(0.01, 0.01, box, fontsize=9, va="bottom",
              bbox=dict(fc="white", alpha=0.9, ec="grey"))
+    _attach_hover(fig, [ax],
+                  [("Close", d.index, d["Price"].to_numpy()),
+                   ("Cycle restored", d.index, d["InPhasePrice"].to_numpy()),
+                   ("Predictor shifted", pidx, d["PredictorPrice"].to_numpy())])
     if save_path:
         fig.savefig(save_path, dpi=140)
     plt.show()
@@ -1075,10 +1123,10 @@ def entry(args):
     if not args.no_plot:
         try:
             # project_bars=lead  -> draw the predictor where it aims (2 bars ahead)
-            plot_predictor_vs_cycle(df, last=150, analysis=ana,
+            plot_predictor_vs_cycle(df, last=20, analysis=ana,
                                     phase_shift=params["phase_shift"],
                                     target_lead=T)
-            plot_next_bars_decision(df, history=10, ahead=lead_proj,
+            plot_next_bars_decision(df, history=40, ahead=lead_proj,
                                     project_bars=lead_proj)
         except ImportError:
             pass
