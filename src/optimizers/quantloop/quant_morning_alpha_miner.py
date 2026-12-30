@@ -8,6 +8,7 @@ except ImportError:
     parent_dir = current_dir.parent.parent.parent
     sys.path.insert(0, str(parent_dir))
     from version import sys__name, sys__version
+from sklearn.linear_model import LogisticRegression, SGDClassifier
 import time
 from utils import str2bool, format_duration, round_price_for_put_credit_spread, round_price_for_call_credit_spread
 from fetchers.data_factory import factory_load_data
@@ -502,7 +503,7 @@ def parse_arguments():
                              "Le décalage suit le calendrier de bourse du dataset (jours disponibles), pas le calendrier civil.")
     parser.add_argument('--seuil-pos', type=float, default=1., help="Seuil multiplicateur du Daily Open pour la cible. Si >1, arrondi au 5 supérieur et si <1, arrondi au 5 inférieur (voir --round-strike)")
     parser.add_argument('--seuil-pos-atr', type=float, default=None, help="Si != None, a préséance sur --seuil-pos. Seuil = Niveau (--target-definition) + mult signé * ATR-14 (Wilder, bougies 1-minute de la fenêtre matinale st1->st2, figé à st2). + au-dessus du niveau, - en dessous.")
-    parser.add_argument('--round-strike', type=str2bool, default=True, help="Arrondir le seuil au multiple de 5 (call: supérieur, put: inférieur) pour <option_credit_spread_style>.")
+    parser.add_argument('--round-strike', type=str2bool, default=True, help="Arrondir le seuil au multiple de 5 (call: supérieur, put: inférieur) pour <option_credit_spread_style>. Defaut: true.")
     parser.add_argument('--use-build-df-close', action="store_true", default=False, help="Utilise la fonction `build_df_future_close_target`, qui utilse un close future.")
     parser.add_argument('--et-gt-open', type=int, default=1,
                         help="1 si la cible est: MinLow  > (Open * seuil)  pour <option_credit_spread_style>"
@@ -1305,6 +1306,9 @@ def entry(args):
             # 'ExtraTrees': ("raw", SingleClassSafeClassifier(ExtraTreesClassifier(n_estimators=100, max_depth=8, random_state=42, n_jobs=1))),
             'GaussianNB': ("raw", SingleClassSafeClassifier(GaussianNB())),
             'HistGradientBoosting': ("raw", SingleClassSafeClassifier(HistGradientBoostingClassifier(max_iter=150, learning_rate=0.05, max_depth=3, random_state=42, l2_regularization=1.0, early_stopping=False))),
+            'SGDClassifier': ('scaled', SingleClassSafeClassifier(SGDClassifier(loss='log_loss',penalty='l2',alpha=1e-3,max_iter=2000,tol=1e-4,class_weight='balanced',average=True,random_state=42,))),
+            'SGD_elasticnet': ('scaled', SingleClassSafeClassifier(SGDClassifier(loss='log_loss', penalty='elasticnet', l1_ratio=0.15, alpha=1e-3,max_iter=2000, tol=1e-4, class_weight='balanced', average=True, random_state=42))),
+            'SGD_modified_huber': ('scaled', SingleClassSafeClassifier(SGDClassifier(loss='modified_huber', penalty='l2', alpha=1e-3,max_iter=2000, tol=1e-4, class_weight='balanced', average=True, random_state=42))),
             #'KNN': ("scaled", SingleClassSafeClassifier(KNeighborsClassifier(n_neighbors=7, weights="distance", n_jobs=1))),
             #'MLP': ("scaled", SingleClassSafeClassifier(MLPClassifier(hidden_layer_sizes=(32,), activation="relu", solver="adam", alpha=1e-3, max_iter=9999, random_state=42, early_stopping=False))),
         }
