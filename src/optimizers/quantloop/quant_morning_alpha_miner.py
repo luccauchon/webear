@@ -503,7 +503,7 @@ def parse_arguments():
     parser.add_argument('--seuil-pos', type=float, default=1., help="Seuil multiplicateur du Daily Open pour la cible. Si >1, arrondi au 5 supérieur et si <1, arrondi au 5 inférieur (voir --round-strike)")
     parser.add_argument('--seuil-pos-atr', type=float, default=None, help="Si != None, a préséance sur --seuil-pos. Seuil = Niveau (--target-definition) + mult signé * ATR-14 (Wilder, bougies 1-minute de la fenêtre matinale st1->st2, figé à st2). + au-dessus du niveau, - en dessous.")
     parser.add_argument('--round-strike', type=str2bool, default=True, help="Arrondir le seuil au multiple de 5 (call: supérieur, put: inférieur) pour <option_credit_spread_style>.")
-    parser.add_argument('--use-build-df-close', type=str2bool, default=False, help="Utilise la fonction `build_df_future_close_target`, qui utilse un close future.")
+    parser.add_argument('--use-build-df-close', action="store_true", default=False, help="Utilise la fonction `build_df_future_close_target`, qui utilse un close future.")
     parser.add_argument('--et-gt-open', type=int, default=1,
                         help="1 si la cible est: MinLow  > (Open * seuil)  pour <option_credit_spread_style>"
                              "0 si la cible est: MaxHigh < (Open * seuil)  pour <option_credit_spread_style>"
