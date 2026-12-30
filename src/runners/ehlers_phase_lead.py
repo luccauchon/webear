@@ -39,8 +39,9 @@ fetchers.data_factory / yfinance (data).
 
 CLI: --no-plot skips all figures (console only); --full-details appends the
 explained 7-point report with the live values of the run; --optimize runs an
-Optuna search of the filter parameters (TSCV on 95% train, 5% test at the end)
-and uses the best params for the rest of the run.
+Optuna search of the filter parameters (TSCV on the train fraction set by
+--train-ratio, default 85%, remainder as held-out test) and uses the best
+params for the rest of the run.
 """
 from __future__ import annotations
 try:
@@ -900,11 +901,11 @@ def full_details_report(prices, df: pd.DataFrame, ana: dict, proj: dict,
 
 
 # ----------------------------------------------------------------------
-# --optimize : Optuna search of the filter parameters (TSCV on 95% train,
-# final evaluation on the last 5% test)
+# --optimize : Optuna search of the filter parameters (TSCV on the train
+# fraction --train-ratio, default 85%; final evaluation on the remaining test)
 # ----------------------------------------------------------------------
 def optimize_filters(prices, n_trials: int = 1000, n_splits: int = 5,
-                     train_frac: float = 0.95, seed: int = 42,
+                     train_frac: float = 0.85, seed: int = 42,
                      median_penalty: float = 0.10, verbose: bool = False,
                      target_lead: int = 1) -> dict:
     """Maximize lead_score (frac(lead>=T) - penalty*|median lead - T|) over
@@ -963,7 +964,10 @@ if __name__ == "__main__":
                     help="print the explained 7-point report with live values at the end")
     ap.add_argument("--optimize", action="store_true",
                     help="Optuna search of lp_period/phase_shift/hp_period: TSCV on "
-                         "95%% train, final eval on 5%% test; best params used below")
+                         "the train fraction (--train-ratio), rest as test; best params used below")
+    ap.add_argument("--train-ratio", type=float, default=0.85, metavar="R",
+                    help="train fraction of the series (0-1, or percent 1-100); the "
+                         "remainder is the held-out test (default 0.85)")
     ap.add_argument("--verbose", action="store_true",
                     help="show the Optuna progress bar during --optimize")
     ap.add_argument("--realtime", action="store_true",
@@ -975,6 +979,9 @@ if __name__ == "__main__":
     args = ap.parse_args()
     if args.optimize_target_lead < 1:
         ap.error("--optimize-target-lead must be >= 1")
+    train_frac = args.train_ratio / 100.0 if args.train_ratio > 1 else args.train_ratio
+    if not 0.0 < train_frac < 1.0:
+        ap.error("--train-ratio must be in (0,1) or (1,100)")
 
     prices = load_prices("^GSPC", dataset_id="day", realtime=args.realtime)
     warmup = min(500, max(0, len(prices) - 250))       # keep >= 250 plottable bars
@@ -984,7 +991,8 @@ if __name__ == "__main__":
     if args.optimize:
         try:
             opt = optimize_filters(prices, verbose=args.verbose,
-                                   target_lead=args.optimize_target_lead)
+                                   target_lead=args.optimize_target_lead,
+                                   train_frac=train_frac)
         except ImportError as exc:
             print("--optimize requires optuna and sklearn:", exc)
             opt = None
@@ -1004,8 +1012,9 @@ if __name__ == "__main__":
             print("test score: %.3f (default params: %.3f)"
                   % (opt["test_score"], opt["test_default_score"]))
             if len(lt):
-                print("test leads>=%d: %.0f%% (default %.0f%%) | median %.1f bars | n=%d"
-                      % (T, 100 * np.mean(lt >= T), dflt, np.median(lt), len(lt)))
+                print("test (last %.0f%%) leads>=%d: %.0f%% (default %.0f%%) | median %.1f bars | n=%d"
+                      % (100 * (1 - opt["n_train"] / len(prices)), T,
+                         100 * np.mean(lt >= T), dflt, np.median(lt), len(lt)))
     elif args.optimize_target_lead != 1:
         print("note: --optimize-target-lead only takes effect with --optimize")
 
@@ -1049,13 +1058,23 @@ if __name__ == "__main__":
     zl = ana["zc_leads"]
     print("xcorr best lag: %+d bars (r=%.3f)" % (ana["best_lag"], ana["best_corr"]))
     if len(tl):
-        print("turning points: n=%d, median lead=%.1f bars, %d-%d bars: %.0f%%, leads>=%d: %.0f%%"
+        print("turning points (FULL history): n=%d, median lead=%.1f bars, %d-%d bars: %.0f%%, leads>=%d: %.0f%%"
               % (len(tl), np.median(tl), T, T + 1,
                  100 * np.mean((tl >= T) & (tl <= T + 1)), T, 100 * np.mean(tl >= T)))
     if len(zl):
-        print("zero crossings: n=%d, median lead=%.1f bars, %d-%d bars: %.0f%%"
+        print("zero crossings (FULL history): n=%d, median lead=%.1f bars, %d-%d bars: %.0f%%"
               % (len(zl), np.median(zl), T, T + 1,
                  100 * np.mean((zl >= T) & (zl <= T + 1))))
+    n_train = opt["n_train"] if opt is not None else int(train_frac * len(prices))
+    tl_tr = turning_point_leads(df.iloc[:n_train])
+    tl_te = turning_point_leads(df.iloc[n_train:])
+    f_tr = 100 * np.mean(tl_tr >= T) if len(tl_tr) else float("nan")
+    f_te = 100 * np.mean(tl_te >= T) if len(tl_te) else float("nan")
+    f_fu = 100 * np.mean(tl >= T) if len(tl) else float("nan")
+    tr_pct = 100.0 * n_train / len(prices)
+    print("leads>=%d side-by-side (%s params): train%.0f%%=%.0f%% (n=%d) | test%.0f%%=%.0f%% (n=%d) | full=%.0f%% (n=%d)"
+          % (T, "optimized" if opt is not None else "default",
+             tr_pct, f_tr, len(tl_tr), 100 - tr_pct, f_te, len(tl_te), f_fu, len(tl)))
 
     fast_diff = None
     try:  # fast path must match the reference implementation (all columns)
