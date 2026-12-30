@@ -10,6 +10,7 @@ except ImportError:
     from version import sys__name, sys__version
 from sklearn.linear_model import LogisticRegression, SGDClassifier
 import time
+import random
 from utils import str2bool, format_duration, round_price_for_put_credit_spread, round_price_for_call_credit_spread
 from fetchers.data_factory import factory_load_data
 import os
@@ -29,6 +30,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import TimeSeriesSplit, cross_val_score, KFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from itertools import combinations
+from math import comb
 from datetime import datetime
 import pickle
 import io
@@ -520,6 +522,9 @@ def parse_arguments():
 
     # Sélection des features
     parser.add_argument('--limit-feature-dim', type=int, default=20, help="Nombre min de features à utiliser. Plus petit == plus de combinaisons à évaluer.")
+    parser.add_argument('--random-feature-dim', type=int, nargs=2, default=None, metavar=('N', 'M'),
+                        help="Tire M combinaisons aléatoires d'au moins N features, sans doublons (remplace l'énumération "
+                             "exhaustive de --limit-feature-dim). M est plafonné à la taille de l'espace des combinaisons. Ex: --random-feature-dim 5 2000.")
 
     #
     parser.add_argument("--realtime", action="store_true", default=False, help="Run in real-time mode to check for live signals using a saved model.")
@@ -1325,9 +1330,26 @@ def entry(args):
     # 5. Évaluation de toutes les combinaisons via Cross-Validation
     # ---------------------------------------------------------
     data_from_workers = []
-    combo_to_be_processed = []
-    for r in range(int(args.limit_feature_dim), len(feature_cols) + 1):
-        combo_to_be_processed.extend([list(c) for c in combinations(feature_cols, r)])
+    random_feature_dim = getattr(args, "random_feature_dim", None)
+    if random_feature_dim is not None:
+        n_min, m_cases = random_feature_dim
+        assert 1 <= n_min <= len(feature_cols), f"--random-feature-dim: N doit être entre 1 et {len(feature_cols)}."
+        assert m_cases >= 1, "--random-feature-dim: M doit être >= 1."
+        space = sum(comb(len(feature_cols), r) for r in range(n_min, len(feature_cols) + 1))
+        m_cases = min(m_cases, space)
+        seen = set()
+        combo_to_be_processed = []
+        while len(combo_to_be_processed) < m_cases:
+            r = random.randint(n_min, len(feature_cols))
+            combo = tuple(sorted(random.sample(feature_cols, r)))
+            if combo not in seen:
+                seen.add(combo)
+                combo_to_be_processed.append(list(combo))
+        print(f"Random feature dim: {m_cases} cas tirés au hasard (>= {n_min} features, espace={space}).")
+    else:
+        combo_to_be_processed = []
+        for r in range(int(args.limit_feature_dim), len(feature_cols) + 1):
+            combo_to_be_processed.extend([list(c) for c in combinations(feature_cols, r)])
 
     use_cases__shared, master_cmd__shared = Queue(), Value("i", 0)
     out__shared = [Queue(1) for k in range(0, nb_worker)]
