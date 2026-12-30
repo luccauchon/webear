@@ -35,6 +35,7 @@ if IS_RUNNING_ON_CASIR:
     BASE_YFINANCE_DIR                       = "/gpfs/groups/gc014b/cj3272/experiences/yfinance"
     BASE_FORECAST_DIR                       = "/gpfs/groups/gc014b/cj3272/experiences/forecast"
     BASE_YFINANCE_1MIN_DAILY_SERIALIZER_DIR = "/gpfs/groups/gc014b/cj3272/experiences/daily"
+    IBKR_HIST                               = "/gpfs/groups/gc014b/cj3272/experiences/ibkr/hist"
 if IS_RUNNING_ON_LINUX_VMWARE:
     BASE_YFINANCE_DIR = "/home/luccauchon/REALTIME/data/yfinance"
     BASE_FORECAST_DIR = "/home/luccauchon/REALTIME/data/forecast"
