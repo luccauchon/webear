@@ -287,9 +287,12 @@ def freq_predictor_fast(price, lp_period: int = 14, phase_shift: float = 45.0,
     lp = lfilter(b, a, hp)
 
     def rms_of(v: np.ndarray) -> np.ndarray:
-        s = pd.Series(v)
-        return np.sqrt((s * s).rolling(rms_length, min_periods=1).sum()
-                       / rms_length).to_numpy()
+        # moving sum via cumsum (zero-padded young window, like Zorro / pandas
+        # rolling(min_periods=1)); avoids pandas overhead in the Optuna loop
+        cs = np.concatenate(([0.0], np.cumsum(v * v)))
+        i = np.arange(len(v))
+        lo = np.maximum(0, i - rms_length + 1)
+        return np.sqrt((cs[i + 1] - cs[lo]) / rms_length)
 
     rms = rms_of(lp)                                     # $ per normalized unit
     ip = lp / np.where(rms != 0.0, rms, 1.0)
@@ -333,15 +336,14 @@ def nominal_lead_bars(cycle_period: float, phase_shift_deg: float) -> float:
 # ----------------------------------------------------------------------
 def _local_extrema(x: np.ndarray, order: int = 2):
     """Strict local maxima / minima (unique value within +/- order bars)."""
-    maxs, mins = [], []
-    for i in range(order, len(x) - order):
-        w = x[i - order:i + order + 1]
-        c = x[i]
-        if c == w.max() and np.count_nonzero(w == c) == 1:
-            maxs.append(i)
-        elif c == w.min() and np.count_nonzero(w == c) == 1:
-            mins.append(i)
-    return np.asarray(maxs, dtype=int), np.asarray(mins, dtype=int)
+    if len(x) < 2 * order + 1:
+        return np.asarray([], dtype=int), np.asarray([], dtype=int)
+    w = np.lib.stride_tricks.sliding_window_view(x, 2 * order + 1)
+    c = w[:, order]
+    uniq = (w == c[:, None]).sum(axis=1) == 1
+    is_max = uniq & (c == w.max(axis=1))
+    is_min = uniq & (c == w.min(axis=1)) & ~is_max
+    return np.flatnonzero(is_max) + order, np.flatnonzero(is_min) + order
 
 
 def _zero_crossings(x: np.ndarray):
@@ -354,15 +356,21 @@ def _match_leads(pred_idx: np.ndarray, cyc_idx: np.ndarray,
                  max_lead: int = 8, max_lag: int = 2):
     """For each cycle event, the closest predictor event of the same kind in
     [t - max_lead, t + max_lag]. lead = t_cycle - t_pred (>0 = predictor first)."""
-    pairs, leads = [], []
-    for t in cyc_idx:
-        cand = pred_idx[(pred_idx >= t - max_lead) & (pred_idx <= t + max_lag)]
-        if len(cand) == 0:
-            continue
-        p = int(cand[np.argmin(np.abs(cand - t))])     # tie -> earliest predictor
-        pairs.append((p, int(t)))
-        leads.append(int(t) - p)
-    return pairs, np.asarray(leads, dtype=int)
+    p = np.asarray(pred_idx, dtype=int)
+    t = np.asarray(cyc_idx, dtype=int)
+    if len(p) == 0 or len(t) == 0:
+        return [], np.asarray([], dtype=int)
+    lo = np.searchsorted(p, t - max_lead, side="left")
+    hi = np.searchsorted(p, t + max_lag, side="right")
+    ok = hi > lo
+    # closest element to t inside [lo, hi) is one of the two neighbours of t,
+    # clamped to the window; invalid windows are masked out below
+    j = np.clip(np.searchsorted(p, t, side="left") - 1, lo, hi - 1)
+    j1 = np.clip(j + 1, lo, hi - 1)
+    pick = np.where(np.abs(p[j] - t) <= np.abs(p[j1] - t), j, j1)  # tie -> earliest
+    pp = p[pick]
+    pairs = [(int(a), int(b)) for a, b in zip(pp[ok], t[ok])]
+    return pairs, (t - pp)[ok]
 
 
 def _tp_events(ip: np.ndarray, pr: np.ndarray, order: int = 2,
