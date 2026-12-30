@@ -900,7 +900,7 @@ def full_details_report(prices, df: pd.DataFrame, ana: dict, proj: dict,
 # --optimize : Optuna search of the filter parameters (TSCV on 95% train,
 # final evaluation on the last 5% test)
 # ----------------------------------------------------------------------
-def optimize_filters(prices, n_trials: int = 500, n_splits: int = 5,
+def optimize_filters(prices, n_trials: int = 2000, n_splits: int = 5,
                      train_frac: float = 0.95, seed: int = 42,
                      median_penalty: float = 0.10, verbose: bool = False) -> dict:
     """Maximize lead_score (frac(lead>=1) - penalty*|median lead - 1|) over
