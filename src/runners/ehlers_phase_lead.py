@@ -587,7 +587,7 @@ def plot_predictor(df: pd.DataFrame, last: int = 250,
     plt.show()
 
 
-def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150, zoom: int = 60,
+def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150,
                             analysis: dict | None = None,
                             title: str = "Predictor vs Filtered Cycle (InPhase)",
                             save_path: str | None = None,
@@ -597,9 +597,8 @@ def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150, zoom: int = 60,
       row 1 : Filtered Cycle (red) vs Predictor (blue) on the last `last` bars,
               turning points marked, matched pairs joined by a dashed segment
               labelled with the measured lead in bars
-      row 2 : zoom on the last `zoom` bars to see the shift bar by bar
-      row 3 : cross-correlogram (lag k = corr(Predictor[t], Cycle[t+k]))
-              and histogram of turning-point leads (1-2 bar zone shaded)
+      row 2 : cross-correlogram (lag k = corr(Predictor[t], Cycle[t+k]))
+              and histogram of turning-point leads (target zone shaded)
     """
     import matplotlib.pyplot as plt
 
@@ -616,16 +615,17 @@ def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150, zoom: int = 60,
     def in_win(g, lo=0):                          # global pos -> window x or None
         return x[g - start] if start + lo <= g < n else None
 
-    fig = plt.figure(figsize=(13, 9), layout="constrained")
-    gs = fig.add_gridspec(3, 2, height_ratios=[2.2, 1.3, 1.2])
+    fig = plt.figure(figsize=(13, 7.5), layout="constrained")
+    gs = fig.add_gridspec(2, 2, height_ratios=[2.2, 1.2])
     ax1 = fig.add_subplot(gs[0, :])
-    ax2 = fig.add_subplot(gs[1, :])
-    ax3 = fig.add_subplot(gs[2, 0])
-    ax4 = fig.add_subplot(gs[2, 1])
+    ax3 = fig.add_subplot(gs[1, 0])
+    ax4 = fig.add_subplot(gs[1, 1])
 
     ip_d = d["InPhase"].to_numpy()
     pr_d = d["Predictor"].to_numpy()
-    for ax, lo in ((ax1, 0), (ax2, max(0, len(d) - zoom))):
+    px_d = d["Price"].to_numpy()
+    ax1_twin = None
+    for ax, lo in ((ax1, 0),):
         ax.axhline(0.0, color="grey", lw=0.8)
         ax.plot(x[lo:], ip_d[lo:], color="red", lw=1.3,
                 label="Filtered Cycle (InPhase)")
@@ -650,7 +650,15 @@ def plot_predictor_vs_cycle(df: pd.DataFrame, last: int = 150, zoom: int = 60,
                 ax.plot([xx], [pr_all[off + int(g)]], "v", color="blue", ms=5)
         ax.grid(alpha=0.3)
         ax.set_ylabel("RMS units")
-    ax1.legend(loc="upper left", ncol=2)
+        axp = ax.twinx()                      # true SPX on a secondary $ axis
+        axp.plot(x[lo:], px_d[lo:], color="black", lw=1.0, label="SPX close ($)")
+        axp.set_ylabel("SPX ($)")
+        axp.grid(False)
+        if ax is ax1:
+            ax1_twin = axp
+    h1, l1 = ax1.get_legend_handles_labels()
+    h2, l2 = ax1_twin.get_legend_handles_labels()
+    ax1.legend(h1 + h2, l1 + l2, loc="upper left", ncol=3)
 
     for kind, p, t in analysis["tp_pairs"]:
         gp, gt = off + p, off + t
@@ -1067,9 +1075,7 @@ def entry(args):
     if not args.no_plot:
         try:
             # project_bars=lead  -> draw the predictor where it aims (2 bars ahead)
-            plot_predictor(df, last=250, project_bars=lead_proj,
-                           phase_shift=params["phase_shift"])
-            plot_predictor_vs_cycle(df, last=150, zoom=60, analysis=ana,
+            plot_predictor_vs_cycle(df, last=150, analysis=ana,
                                     phase_shift=params["phase_shift"],
                                     target_lead=T)
             plot_next_bars_decision(df, history=10, ahead=lead_proj,
