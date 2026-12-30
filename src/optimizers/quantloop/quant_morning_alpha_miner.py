@@ -128,6 +128,10 @@ class TopNEnsembleModel:
     def get_st1_st2(self):
         return self.args.st1, self.args.st2
 
+    def get_target_day_offset(self):
+        # Nombre de séances dans le futur utilisées pour le Close de la cible (1 = demain).
+        return int(getattr(self.args, "target_day_offset", 1))
+
     def fit(self, X, y, top_models_df, model_factory):
         """
         Entraîne tous les modèles du top sur les données fournies.
@@ -450,6 +454,7 @@ def parse_arguments():
 
     # Identifiant du dataset à charger
     parser.add_argument('--dataset-id', type=str, default="intraday_1min", help="ID du dataset à charger.")
+    parser.add_argument('--ibkr', action="store_true", default=False, help="Utilisation des données historiques de IBKR pour créer le dataset.")
 
     # Nombre de workers pour le multiprocessing
     parser.add_argument('--nb-worker', type=int, default=12, help="Nombre de workers pour l'évaluation parallèle.")
@@ -469,19 +474,31 @@ def parse_arguments():
     parser.add_argument('--et2', type=str, default="16:00", help="Heure de fin de la fenêtre cible (HH:MM).")
 
     # Définition de la cible (target)
+    parser.add_argument('--target-day-offset', '--target-days-ahead', type=int, default=1,
+                        help="Nombre de SÉANCES dans le futur pour le Close utilisé comme cible. "
+                             "1 (défaut) = close de demain, 0 = close du jour même, 2 = close de dans 2 séances, etc. "
+                             "Le décalage suit le calendrier de bourse du dataset (jours disponibles), pas le calendrier civil.")
     parser.add_argument('--seuil-pos', type=float, default=1., help="Seuil multiplicateur du Daily Open pour la cible. Si >1, arrondi au 5 supérieur et si <1, arrondi au 5 inférieur (voir --round-strike)")
     parser.add_argument('--seuil-pos-atr', type=float, default=None, help="Si != None, a préséance sur --seuil-pos. Seuil = Niveau (--target-definition) + mult signé * ATR-14 (Wilder, bougies 1-minute de la fenêtre matinale st1->st2, figé à st2). + au-dessus du niveau, - en dessous.")
     parser.add_argument('--round-strike', type=str2bool, default=True, help="Arrondir le seuil au multiple de 5 (call: supérieur, put: inférieur) pour <option_credit_spread_style>.")
+    parser.add_argument('--use-build-df-close', type=str2bool, default=False, help="Utilise la fonction `build_df_future_close_target`, qui utilse un close future.")
     parser.add_argument('--et-gt-open', type=int, default=1,
                         help="1 si la cible est: MinLow  > (Open * seuil)  pour <option_credit_spread_style>"
-                             "0 si la cible est: MaxHigh < (Open * seuil)  pour <option_credit_spread_style>")
+                             "0 si la cible est: MaxHigh < (Open * seuil)  pour <option_credit_spread_style>"
+                             "1 si la cible est: Close(t+N) > (Niveau * seuil)  pour <option_credit_spread_style>"
+                             "0 si la cible est: Close(t+N) < (Niveau * seuil)  pour <option_credit_spread_style>"
+                        )
     parser.add_argument('--target-definition', type=str, default="open_as_level", choices=["open_as_level", "last_morning_close_as_level", "last_morning_vwap_as_level"], help="Définition de la cible à utiliser")
     parser.add_argument('--style-execution', type=str, default="option_credit_spread_style", choices=["option_credit_spread_style", "trader_style"], help="Définition du mode d'exécution à utiliser")
     parser.add_argument("--n-split", "--train-ratio", type=float, default=0.85, help="Train/Test split ratio (default: 0.85).")
+    parser.add_argument("--embargo-days", type=int, default=0,
+                        help="Optionnel: retire les N dernières journées du TRAIN (purge). Utile avec --target-day-offset > 0 "
+                             "car la cible de ces journées chevauche la période de TEST. 0 (défaut) = split inchangé.")
 
     # Sélection des features
     parser.add_argument('--limit-feature-dim', type=int, default=20, help="Nombre min de features à utiliser. Plus petit == plus de combinaisons à évaluer.")
 
+    #
     parser.add_argument("--realtime", action="store_true", default=False, help="Run in real-time mode to check for live signals using a saved model.")
     parser.add_argument("--modelfile", type=str, default=None, help="Specific model filename to load in real-time mode. If not provided, loads the latest model.")
     parser.add_argument("--output-dir", type=str, default="quant", help="Model save directory")
@@ -830,6 +847,361 @@ def build_df(df, args, generate_for_realtime=False):
     }
 
 
+def build_df_future_close_target(df, args, generate_for_realtime=False):
+    verbose = bool(getattr(args, "verbose", True))
+
+    # Récupérer les variables du shell
+    heure_debut_str = str(args.st1)
+    heure_fin_str = str(args.st2)
+
+    time_debut = datetime.strptime(heure_debut_str, "%H:%M").time()
+    time_fin = datetime.strptime(heure_fin_str, "%H:%M").time()
+
+    assert time_debut < time_fin and time_debut >= datetime.strptime("09:30", "%H:%M").time()
+    assert time_fin >=  datetime.strptime("09:45", "%H:%M").time()
+    assert (df.index[1] - df.index[0]).seconds == 60, f"{df.index[1]} - {df.index[0]}"
+
+    ema_9 = int(getattr(args, "ema9", 9))
+    ema_21 = int(getattr(args, "ema21", 21))
+    rsi_14 = int(getattr(args, "rsi14", 14))
+    macd_5 = int(getattr(args, "macd5", 5))
+    fenetre_analysee = (time_debut, time_fin)
+    seuil_pos = float(args.seuil_pos)
+
+    # ---------------------------------------------------------
+    # 1.5 NOUVELLE LOGIQUE DE CIBLE (TARGET)
+    #     La cible n'utilise plus le MaxHigh/MinLow de la fenêtre après-midi:
+    #     elle utilise le CLOSE de la séance t+N (N = --target-day-offset, défaut 1 = demain).
+    #     Le niveau de référence (Daily Open / Morning Close / Morning VWAP) et le seuil
+    #     (--seuil-pos / --seuil-pos-atr / --round-strike) restent calculés exactement pareil.
+    # ---------------------------------------------------------
+    target_day_offset = int(getattr(args, "target_day_offset", 1))
+    assert target_day_offset >= 0, "--target-day-offset doit être >= 0 (0 = close du jour même, 1 = close de demain)."
+
+    # 1. Prix d'ouverture quotidien (Daily Open) + Close quotidien (dernière bougie 1-min de la séance).
+    daily_open = df.groupby(df.index.date)['Open'].first()
+    daily_close = df.groupby(df.index.date)['Close'].last()
+
+    # 2. Close FUTUR: décalage de N séances sur le calendrier de bourse du dataset.
+    #    IMPORTANT: le shift est fait AVANT tout filtre (ATR, dropna, ...) pour que "+N jours"
+    #    reste "+N séances de bourse" et non "+N lignes retenues".
+    daily_dates = pd.Series(daily_close.index, index=daily_close.index)
+    future_close_by_date = daily_close.shift(-target_day_offset)
+    future_date_by_date = daily_dates.shift(-target_day_offset)
+
+    # 3. Ancienne fenêtre après-midi: conservée uniquement pour validation des arguments
+    #    et compatibilité des métadonnées du modèle (get_et1_et2).
+    time_15ish = datetime.strptime(str(args.et1), "%H:%M").time()
+    time_16ish = datetime.strptime(str(args.et2), "%H:%M").time()
+    assert time_15ish < time_16ish <= datetime.strptime("16:00", "%H:%M").time()
+
+    # ---------------------------------------------------------
+    # 2. Analyse de la fenêtre et Feature Engineering
+    # ---------------------------------------------------------
+    morning_mask = (df.index.time >= fenetre_analysee[0]) & (df.index.time <= fenetre_analysee[1])
+    df_morning = df[morning_mask].copy()
+    df_morning['typical_price'] = (df_morning['High'] + df_morning['Low'] + df_morning['Close']) / 3.0
+    df_morning['tp_vol'] = df_morning['typical_price'] * df_morning['Volume']
+    df_morning['up_volume'] = np.where(df_morning['Close'] > df_morning['Open'], df_morning['Volume'], 0)
+
+    daily_morning_groups = df_morning.groupby(df_morning.index.date)
+
+    df_morning['cum_tp_vol'] = daily_morning_groups['tp_vol'].cumsum()
+    df_morning['cum_vol'] = daily_morning_groups['Volume'].cumsum()
+    df_morning['cum_up_vol'] = daily_morning_groups['up_volume'].cumsum()
+    df_morning['vwap'] = np.where(df_morning['cum_vol'] > 0, df_morning['cum_tp_vol'] / df_morning['cum_vol'], np.nan)
+    df_morning['vwap_slope'] = daily_morning_groups['vwap'].diff()
+    df_morning['vwap_deriv'] = daily_morning_groups['vwap_slope'].diff()
+
+    morning_groups = df_morning.groupby(df_morning.index.date)
+
+    def calc_rsi(series, period=14):
+        delta = series.diff()
+        gain = delta.where(delta > 0, 0.0)
+        loss = -delta.where(delta < 0, 0.0)
+        avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+        avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+        rs = avg_gain / avg_loss
+        return 100 - (100 / (1 + rs))
+
+    df_morning['ema_9'] = morning_groups['Close'].transform(lambda x: x.ewm(span=ema_9, adjust=False).mean())
+    df_morning['ema_21'] = morning_groups['Close'].transform(lambda x: x.ewm(span=ema_21, adjust=False).mean())
+    df_morning['rsi_14'] = morning_groups['Close'].transform(lambda x: calc_rsi(x, period=rsi_14))
+    df_morning['macd_line'] = df_morning['ema_9'] - df_morning['ema_21']
+    df_morning['macd_signal'] = morning_groups['macd_line'].transform(lambda x: x.ewm(span=macd_5, adjust=False).mean())
+    df_morning['macd_hist'] = df_morning['macd_line'] - df_morning['macd_signal']
+    df_morning['ema_diff'] = df_morning['ema_9'] - df_morning['ema_21']
+
+    df_morning__last_close_value = morning_groups['Close'].last()
+    df_morning__last_vwap_value  = morning_groups['vwap'].last()
+
+    # Agrégation journalière
+    df_morning['is_above_vwap'] = df_morning['Close'] > df_morning['vwap']
+    pct_above_vwap_series = morning_groups['is_above_vwap'].mean()
+    # En % du VWAP de fin de matinée : invariant à l'échelle des prix sur long historique
+    last_slope_series = morning_groups['vwap_slope'].last() / df_morning__last_vwap_value * 100
+    last_deriv_series = morning_groups['vwap_deriv'].last() / df_morning__last_vwap_value * 100
+
+    morning_high = morning_groups['High'].max()
+    morning_low = morning_groups['Low'].min()
+    morning_open = morning_groups['Open'].first()
+    morning_close_hhmm = morning_groups['Close'].last()
+    morning_range_pct = ((morning_high - morning_low) / morning_open) * 100
+
+    morning_high_ref = morning_groups.apply(lambda g: g['High'].iloc[:-1].max(), include_groups=False)
+    morning_low_ref = morning_groups.apply(lambda g: g['Low'].iloc[:-1].min(), include_groups=False)
+
+    breakout_signal = pd.Series(0, index=morning_close_hhmm.index, dtype=int)
+    breakout_signal[morning_close_hhmm > morning_high_ref] = 1
+    breakout_signal[morning_close_hhmm < morning_low_ref] = -1
+
+    total_morning_vol = morning_groups['Volume'].sum()
+    total_morning_up_vol = morning_groups['up_volume'].sum()
+    up_volume_ratio = total_morning_up_vol / total_morning_vol
+
+    vwap_1030 = morning_groups['vwap'].last()
+    vwap_distance_pct = ((morning_close_hhmm - vwap_1030) / vwap_1030) * 100
+
+    df_morning['cross_vwap'] = (df_morning['Close'] > df_morning['vwap']).astype(int)
+    vwap_crossings = morning_groups['cross_vwap'].apply(lambda x: x.diff().abs().sum() / 2)
+
+    rsi_last = morning_groups['rsi_14'].last()
+    rsi_first = morning_groups['rsi_14'].first()
+    rsi_delta = rsi_last - rsi_first
+
+    ema9_last = morning_groups['ema_9'].last()
+    close_ema9_dist_pct = ((morning_close_hhmm - ema9_last) / ema9_last) * 100
+    ema_cross_direction = np.sign(morning_groups['ema_diff'].last())
+
+    # En % du close de fin de matinée : invariant à l'échelle des prix sur long historique
+    macd_hist_last = morning_groups['macd_hist'].last() / morning_close_hhmm * 100
+    macd_hist_first = morning_groups['macd_hist'].first() / morning_close_hhmm * 100
+    macd_hist_delta = macd_hist_last - macd_hist_first
+
+    daily_morning_open = daily_morning_groups['Open'].first()
+    daily_morning_close = daily_morning_groups['Close'].last()
+    prev_daily_morning_close = daily_morning_close.shift(1)
+
+    daily_df = pd.DataFrame({
+        'pct_above_vwap_morning': pct_above_vwap_series,
+        'last_vwap_slope': last_slope_series,
+        'last_vwap_deriv': last_deriv_series,
+        'morning_range_pct': morning_range_pct,
+        'breakout_signal': breakout_signal,
+        'up_volume_ratio': up_volume_ratio,
+        'vwap_distance_pct': vwap_distance_pct,
+        'vwap_crossings': vwap_crossings,
+        'rsi_last': rsi_last,
+        'rsi_delta': rsi_delta,
+        'close_ema9_dist_pct': close_ema9_dist_pct,
+        'ema_cross_direction': ema_cross_direction,
+        'macd_hist_last': macd_hist_last,
+        'macd_hist_delta': macd_hist_delta,
+        'Morning_Open': daily_morning_open,
+        'Morning_Close': daily_morning_close,
+        'Morning_VWAP': df_morning__last_vwap_value,
+        'gap_pct': ((daily_morning_open - prev_daily_morning_close) / prev_daily_morning_close) * 100,
+        # Rendements CUMULÉS 1..4 jours se terminant AUJOURD'HUI (close matin connu à st2).
+        # Nom 'prev_day_return' conservé tel quel pour compatibilité avec les modèles sauvegardés.
+        'prev_day_return_t1': ((daily_morning_close - prev_daily_morning_close) / prev_daily_morning_close) * 100,
+        'prev_day_return_t2': ((daily_morning_close - prev_daily_morning_close.shift(1)) / prev_daily_morning_close.shift(1)) * 100,
+        'prev_day_return_t3': ((daily_morning_close - prev_daily_morning_close.shift(2)) / prev_daily_morning_close.shift(2)) * 100,
+        'prev_day_return_t4': ((daily_morning_close - prev_daily_morning_close.shift(3)) / prev_daily_morning_close.shift(3)) * 100,
+        # Rendements JOUR PAR JOUR des jours précédents : lag1 = veille, lag2 = avant-hier, lag3 = j-3, lag4 = j-4
+        'day_return_lag1': ((prev_daily_morning_close - prev_daily_morning_close.shift(1)) / prev_daily_morning_close.shift(1)) * 100,
+        'day_return_lag2': ((prev_daily_morning_close.shift(1) - prev_daily_morning_close.shift(2)) / prev_daily_morning_close.shift(2)) * 100,
+        'day_return_lag3': ((prev_daily_morning_close.shift(2) - prev_daily_morning_close.shift(3)) / prev_daily_morning_close.shift(3)) * 100,
+        'day_return_lag4': ((prev_daily_morning_close.shift(3) - prev_daily_morning_close.shift(4)) / prev_daily_morning_close.shift(4)) * 100,
+    })
+
+    feature_cols = [
+        'pct_above_vwap_morning',
+        'last_vwap_slope',
+        'last_vwap_deriv',
+        'morning_range_pct',
+        'breakout_signal',
+        'up_volume_ratio',
+        'vwap_distance_pct',
+        'vwap_crossings',
+        'rsi_last',
+        'rsi_delta',
+        'close_ema9_dist_pct',
+        'ema_cross_direction',
+        'macd_hist_last',
+        'macd_hist_delta',
+        'gap_pct',
+        'prev_day_return_t1',
+        'prev_day_return_t2',
+        'prev_day_return_t3',
+        'prev_day_return_t4',
+        'day_return_lag1',
+        'day_return_lag2',
+        'day_return_lag3',
+        'day_return_lag4',
+        # 'Morning_Open',
+        # 'Morning_Close',
+        # 'Morning_VWAP',
+    ]
+    style_execution = getattr(args, "style_execution", "option_credit_spread_style")
+    target_definition, str_target_def = getattr(args, "target_definition", "open_as_level"), ""
+    if verbose: print(f"Execution Style: {style_execution}   Target Definition: {target_definition}")
+    if verbose: print(f"Target: CLOSE de la séance t+{target_day_offset} (décalage en séances de bourse disponibles dans le dataset)")
+    if verbose: print(f"X is: Features computed from {heure_debut_str} and {heure_fin_str} and from previous days")
+    if generate_for_realtime:
+        X = daily_df[feature_cols].copy()
+        if verbose: print(f"[REALTIME] [{len(X):5d}]  {X.index[0].strftime('%Y-%m-%d')} --> {X.index[-1].strftime('%Y-%m-%d')}")
+        if verbose: print(f"[REALTIME] Fenetre analyse: {fenetre_analysee}")
+        if verbose: print(f"[REALTIME] Cible (non calculée en realtime): CLOSE t+{target_day_offset}")
+        return X
+
+    # ---------------------------------------------------------
+    # 2.5 APPLICATION DE LA NOUVELLE CIBLE (CLOSE de t+N)
+    # ---------------------------------------------------------
+    strict_sup = int(args.et_gt_open)
+    assert strict_sup in [0, 1]
+    seuil_pos_atr = getattr(args, "seuil_pos_atr", None)
+    round_strike = bool(getattr(args, "round_strike", True))
+    round_method = lambda x: x
+    if round_strike:
+        if seuil_pos_atr is not None:
+            if seuil_pos_atr > 0:   round_method = round_price_for_call_credit_spread
+            elif seuil_pos_atr < 0: round_method = round_price_for_put_credit_spread
+        elif seuil_pos > 1:    round_method = round_price_for_call_credit_spread
+        elif seuil_pos < 1:    round_method = round_price_for_put_credit_spread
+
+    atr14_morning = None
+    if seuil_pos_atr is not None:
+        # ATR-14 Wilder sur les bougies 1-minute de la fenêtre matinale (st1->st2), figé à st2.
+        # >=14 bougies requises ; la fenêtre en fournit au moins 16 (assert st2 >= 09:45).
+        def _atr14_last(g):
+            prev_c = g['Close'].shift(1)
+            tr = pd.concat([
+                g['High'] - g['Low'],
+                (g['High'] - prev_c).abs(),
+                (g['Low'] - prev_c).abs(),
+            ], axis=1).max(axis=1)
+            return tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1]
+        atr14_morning = df_morning.groupby(df_morning.index.date).apply(_atr14_last, include_groups=False)
+        # Les jours sans ATR valide (<14 bougies matinales) sont exclus du dataset, pas étiquetés 0
+        daily_df = daily_df.loc[atr14_morning.reindex(daily_df.index).notna()].copy()
+
+    if "open_as_level" == target_definition:
+        str_target_def = "Daily Open"
+        niveau = daily_open.reindex(daily_df.index)
+    elif "last_morning_close_as_level" == target_definition:
+        str_target_def = "Daily Morning Close"
+        niveau = df_morning__last_close_value.reindex(daily_df.index)
+    elif "last_morning_vwap_as_level" == target_definition:
+        str_target_def = "Daily Morning VWAP Close"
+        niveau = df_morning__last_vwap_value.reindex(daily_df.index)
+    else: assert False
+
+    # Close futur aligné sur les journées retenues (NaN pour les N dernières séances du dataset).
+    future_close = future_close_by_date.reindex(daily_df.index)
+    future_close_date = future_date_by_date.reindex(daily_df.index)
+    daily_df['Future_Close'] = future_close
+    daily_df['Future_Close_Date'] = future_close_date
+    daily_df['Target_Day_Offset'] = target_day_offset
+
+    str_horizon = f"CLOSE of t+{target_day_offset}"
+    if style_execution == "option_credit_spread_style":
+        if seuil_pos_atr is not None:
+            seuil_calcule = (niveau + seuil_pos_atr * atr14_morning.reindex(daily_df.index)).apply(round_method)
+            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(morning)"
+        else:
+            assert 0.9 < seuil_pos < 1.1
+            seuil_calcule = (niveau * seuil_pos).apply(round_method)
+            str_seuil = f"{str_target_def} * {seuil_pos}"
+        if 1 == strict_sup:
+            target_condition = future_close > seuil_calcule
+            if verbose: print(f"Y is: {str_horizon} is '>' than {str_seuil}")
+        else:
+            target_condition = future_close < seuil_calcule
+            if verbose: print(f"Y is: {str_horizon} is '<' than {str_seuil}")
+    if style_execution == "trader_style":
+        assert target_definition in ("last_morning_close_as_level", "last_morning_vwap_as_level")
+        if seuil_pos_atr is not None:
+            seuil_calcule = niveau + seuil_pos_atr * atr14_morning.reindex(daily_df.index)
+            str_seuil = f"{str_target_def} + {seuil_pos_atr}*ATR14(morning)"
+            seuil_sign = seuil_pos_atr
+        else:
+            assert -.1 < seuil_pos < .1
+            seuil_calcule = niveau + (niveau * seuil_pos)
+            str_seuil = f"{str_target_def} + {seuil_pos}*{str_target_def}"
+            seuil_sign = seuil_pos
+        if 1 == strict_sup:
+            assert seuil_sign > 0.
+            target_condition = future_close > seuil_calcule
+            if verbose: print(f"Y is: {str_horizon} is '>' than {str_seuil}")
+        else:
+            assert seuil_sign < 0.
+            target_condition = future_close < seuil_calcule
+            if verbose: print(f"Y is: {str_horizon} is '<' than {str_seuil}")
+
+    daily_df['Seuil'] = seuil_calcule
+
+    # Les journées sans close futur (les N dernières séances) ne doivent JAMAIS être étiquetées 0:
+    # on les met à NaN puis on les exclut via le dropna final.
+    target_valid = future_close.notna() & seuil_calcule.notna()
+    daily_df['target'] = target_condition.astype(float).where(target_valid)
+    nb_sans_close_futur = int((~target_valid).sum())
+    if verbose and nb_sans_close_futur:
+        print(f"[TARGET] {nb_sans_close_futur} journée(s) sans close futur disponible (t+{target_day_offset}) -> exclues du dataset")
+
+    daily_df = daily_df.dropna(subset=feature_cols + ['target'])
+    if len(daily_df) == 0:
+        raise ValueError(f"Aucune journée exploitable: vérifie --target-day-offset ({target_day_offset}) et l'historique chargé.")
+    daily_df['target'] = daily_df['target'].astype(int)
+
+    experience_str_desc = ""
+    seuil_str = f"{seuil_pos}" if seuil_pos_atr is None else f"{seuil_pos_atr:.1f}atr1min"
+    horizon_str = f"closeT{target_day_offset:+d}"
+    if style_execution == "option_credit_spread_style":
+        round_str = "" if round_strike else "noround__"
+        experience_str_desc = (f"{seuil_str}__{round_str}{heure_debut_str}-{heure_fin_str}__{horizon_str}_Close_{strict_sup}_Open__"
+            f"{ema_9}{ema_21}{rsi_14}{macd_5}__").replace('datetime.time', '').replace('(', '').replace(')', '').replace(',', '').replace(' ', '_').replace(':', '')
+    if style_execution == "trader_style":
+        _str_2 = "CloseAbove" if 1 == strict_sup else "CloseBelow"
+        experience_str_desc = (f"{seuil_str}__{heure_debut_str}-{heure_fin_str}__{horizon_str}__{_str_2}__"
+            f"{ema_9}{ema_21}{rsi_14}{macd_5}__").replace('datetime.time', '').replace('(', '').replace(')', '').replace(',', '').replace(' ', '_').replace(':', '')
+
+    # ---------------------------------------------------------
+    # 3. Préparation des données et Split Temporel
+    # ---------------------------------------------------------
+    X = daily_df[feature_cols].copy()
+    y = daily_df['target'].copy()
+
+    # Split temporel strict
+    split_idx = int(len(daily_df) * float(getattr(args, "n_split", 0.9)))
+
+    # Purge optionnelle (embargo) des dernières journées du TRAIN: leur cible t+N tombe dans le TEST.
+    embargo_days = max(0, int(getattr(args, "embargo_days", 0) or 0))
+    train_end = max(0, split_idx - embargo_days)
+
+    X_train, X_test = X.iloc[:train_end].copy(), X.iloc[split_idx:].copy()
+    y_train, y_test = y.iloc[:train_end], y.iloc[split_idx:]
+    if verbose:
+        print(f"[TRAIN] [{len(X_train):5d}]  {X_train.index[0].strftime('%Y-%m-%d')} --> {X_train.index[-1].strftime('%Y-%m-%d')}")
+        print(f"[TEST]  [{len(X_test):5d}]  {X_test.index[0].strftime('%Y-%m-%d')} --> {X_test.index[-1].strftime('%Y-%m-%d')}\n")
+        if target_day_offset > 0 and embargo_days == 0:
+            print(f"[WARN] Cible à t+{target_day_offset}: les {target_day_offset} dernière(s) journée(s) du TRAIN ont une cible qui tombe dans le TEST. "
+                  f"Utilise --embargo-days {target_day_offset} pour les purger.\n")
+    assert len(X_train) > 0 and len(X_test) > 0, "Split vide: vérifie --n-split / --embargo-days / --target-day-offset."
+    assert len(X>0) and len(X)==len(y)
+    return {
+        "full_df": daily_df.copy(),
+        "X": X,
+        "y": y,
+        "X_train": X_train,
+        "X_test": X_test,
+        "y_train": y_train,
+        "y_test": y_test,
+        "feature_cols": feature_cols,
+        "target_cols": ["target"],
+        "experience_str_desc": experience_str_desc
+    }
+
+
 def entry(args):
     # ---------------------------------------------------------
     # 1. Chargement et préparation des données
@@ -848,7 +1220,7 @@ def entry(args):
         return run_realtime(modelfile=args.modelfile, verbose=getattr(args, "verbose", True), daily_df_precomputed=getattr(args, "daily_df_precomputed", None))
 
     print(f"Command Line: {command_line}")
-    df = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"realtime": getattr(args, "realtime", False)})
+    df = factory_load_data(_dataset_id=args.dataset_id, _ticker=args.ticker, _args={"realtime": getattr(args, "realtime", False), "ibkr_hist": getattr(args, "ibkr", False)})
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -860,7 +1232,10 @@ def entry(args):
     # ---------------------------------------------------------
     #
     # ---------------------------------------------------------
-    data = build_df(df=df, args=args, generate_for_realtime=False)
+    if getattr(args, "use_build_df_close"):
+        data = build_df_future_close_target(df=df, args=args, generate_for_realtime=False)
+    else:
+        data = build_df(df=df, args=args, generate_for_realtime=False)
     X, y, X_train, X_test, y_train, y_test, feature_cols, experience_str_desc = itemgetter(
         "X", "y", "X_train", "X_test", "y_train", "y_test", "feature_cols", "experience_str_desc"
     )(data)
