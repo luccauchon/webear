@@ -23,7 +23,7 @@ from sklearn.neighbors import KNeighborsClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.svm import SVC
 from sklearn.naive_bayes import GaussianNB
-from sklearn.metrics import f1_score
+from sklearn.metrics import f1_score, fbeta_score, make_scorer
 from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import TimeSeriesSplit, cross_val_score, KFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
@@ -369,6 +369,26 @@ class TopNEnsembleModel:
             pass
 
 
+def _resolve_beta(args):
+    beta = getattr(args, "beta", None)
+    if beta is None:
+        beta = {"balanced": 1.0, "precision": 0.5, "recall": 2.0}[getattr(args, "favor", "balanced")]
+    beta = float(beta)
+    assert beta >= 0, "--beta doit être >= 0 (0 = précision pure)."
+    return beta
+
+
+def _scoring_spec(beta):
+    # ('fbeta', beta) est résolu en make_scorer côté worker ; 'f1_weighted' = comportement historique.
+    return "f1_weighted" if beta == 1.0 else ("fbeta", beta)
+
+
+def _weighted_score(y_true, y_pred, beta):
+    if beta == 1.0:
+        return f1_score(y_true, y_pred, average="weighted", zero_division=0)
+    return fbeta_score(y_true, y_pred, beta=beta, average="weighted", zero_division=0)
+
+
 def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, k):
     # Attendre le Go du master
     while True:
@@ -403,7 +423,9 @@ def _worker_processor(use_cases__shared, master_cmd__shared, out__shared, k):
             #     classes, counts = np.unique(y_tr, return_counts=True)
             #     print(f"Fold {i}: n={len(y_tr)} classes={classes} counts={counts}")
 
-            cv_scores = cross_val_score(pipe, X_train_sub, y_train, cv=tscv, scoring='f1_weighted', n_jobs=1, error_score=np.nan)
+            if isinstance(scoring, tuple):
+                scoring = make_scorer(fbeta_score, beta=scoring[1], average="weighted", zero_division=0)
+            cv_scores = cross_val_score(pipe, X_train_sub, y_train, cv=tscv, scoring=scoring, n_jobs=1, error_score=np.nan)
             # Calculate mean/std ignoring NaNs from failed folds
             if np.isnan(cv_scores).all():
                 # If all folds failed (e.g., target is completely uniform in this timespan)
@@ -506,6 +528,11 @@ def parse_arguments():
     # Optimisation
     parser.add_argument("--n-splits-tscv", type=int, default=6, help="")
     parser.add_argument("--alpha", type=float, default=1., help="")
+    parser.add_argument("--favor", type=str, default="balanced", choices=["balanced", "precision", "recall"],
+                        help="Favorise la précision ou le rappel dans l'optimisation CV via un score F-beta pondéré: "
+                             "precision => beta=0.5, recall => beta=2. balanced (défaut) => beta=1 = F1, comportement historique.")
+    parser.add_argument("--beta", type=float, default=None,
+                        help="Beta explicite du score F-beta, a préséance sur --favor. <1 favorise la précision, >1 le rappel, 1 = F1, 0 = précision pure.")
 
     return parser.parse_args()
 
@@ -1240,6 +1267,13 @@ def entry(args):
         "X", "y", "X_train", "X_test", "y_train", "y_test", "feature_cols", "experience_str_desc"
     )(data)
 
+    beta = _resolve_beta(args)
+    scoring_spec = _scoring_spec(beta)
+    scoring_label = "F1-weighted" if beta == 1.0 else f"F{beta:g}-weighted"
+    if beta != 1.0:
+        experience_str_desc += f"fbeta{beta:g}__"
+    print(f"Optimisation: score {scoring_label} (beta={beta:g})")
+
     # Si l'expérience existe, on quitte.
     if os.path.exists(args.output_dir):
         for a_file in os.listdir(args.output_dir):
@@ -1324,7 +1358,7 @@ def entry(args):
                         X_train_sub,
                         y_train,
                         tscv,
-                        'f1_weighted',
+                        scoring_spec,
                         features_str,
                         model_name,
                         combo_list,
@@ -1381,7 +1415,7 @@ def entry(args):
 
         model.fit(X_tr, y_train)
         preds = model.predict(X_te)
-        test_f1 = f1_score(y_test, preds, average='weighted')
+        test_f1 = _weighted_score(y_test, preds, beta)
 
         test_results.append({
             'Model': model_name,
@@ -1399,7 +1433,7 @@ def entry(args):
     df_test_top = df_test_results.head(10).sort_values(by='CV_F1_Score', ascending=False)
     df_test_bottom = df_test_results.tail(3).sort_values(by='CV_F1_Score', ascending=True)
 
-    str_info_dataset = "Classés par F1-Score :: Entraînement sur TRAIN+VAL et Évaluation sur TEST"
+    str_info_dataset = f"Classés par {scoring_label} :: Entraînement sur TRAIN+VAL et Évaluation sur TEST"
 
     print("=" * 90)
     print(f"TOP 10 MODÈLES ({str_info_dataset})")
@@ -1428,8 +1462,8 @@ def entry(args):
     print("=" * 90)
     print(f"Modèle       : {best_model['Model']}")
     print(f"Nb Features  : {best_model['Num_Features']}")
-    print(f"CV F1-Score  : {best_model['CV_F1_Score']:.8%}")
-    print(f"TEST F1-Score: {best_model['Test_F1_Score']:.8%}")
+    print(f"CV {scoring_label}  : {best_model['CV_F1_Score']:.8%}")
+    print(f"TEST {scoring_label}: {best_model['Test_F1_Score']:.8%}")
     print(f"Features     : {', '.join(best_model['Features'])}")
 
     # ---------------------------------------------------------
@@ -1471,9 +1505,9 @@ def entry(args):
 
             agg_test = eval_top_n_model.predict_aggregated(X_test)
             agg_test_preds = agg_test['predicted_class'].to_numpy()
-            agg_test_f1 = f1_score(y_test, agg_test_preds, average='weighted')
+            agg_test_f1 = _weighted_score(y_test, agg_test_preds, beta)
 
-            print(f"[INFO] Agrégat {name_top} (entraîné sur TRAIN seulement) | TEST F1: {agg_test_f1:.8f}")
+            print(f"[INFO] Agrégat {name_top} (entraîné sur TRAIN seulement) | TEST {scoring_label}: {agg_test_f1:.8f}")
             print(
                 f"[INFO] Moyenne médiane proba test: {agg_test['median_probability'].mean():.6f} | "
                 f"Moyenne std proba test: {agg_test['std_probability'].mean():.6f}"
