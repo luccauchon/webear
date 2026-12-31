@@ -44,6 +44,7 @@ def _parse_arguments():
     parser.add_argument('--ticker', type=str, default="^GSPC", help="Ticker de l'actif à analyser.")
     # Identifiant du dataset à charger
     parser.add_argument('--dataset-id', type=str, default="intraday_1min", help="ID du dataset à charger.")
+    parser.add_argument('--ibkr', action="store_true", default=False, help="Utilisation des données historiques de IBKR pour créer le dataset.")
     parser.add_argument("--realtime", action="store_true", default=False, help="")
     parser.add_argument("--extract-experiences-configuration", type=str, default=None, help="Extrait st1/st2/et1/et2/seuil-pos des expériences présentes dans le répertoire spécifié")
     parser.add_argument("--models-dir", type=str, default="quant", help="Directory where all the models are located")
@@ -704,7 +705,7 @@ def entry(args):
     ###########################################################################
     # Lecture des données
     ###########################################################################
-    df_1minute = factory_load_data(_dataset_id="intraday-1min", _ticker=args.ticker, _args={})
+    df_1minute = factory_load_data(_dataset_id="intraday-1min", _ticker=args.ticker, _args={"ibkr_hist": getattr(args, "ibkr", False)})
     if isinstance(df_1minute.columns, pd.MultiIndex): df_1minute.columns = df_1minute.columns.get_level_values(0)
     df_1minute = df_1minute.sort_index()
     go_long, go_short = True, False
