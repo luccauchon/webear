@@ -2295,7 +2295,7 @@ def entry(args):
         if df_val is not None:
             if args.verbose: print(f"   🔄 Optimizing on TRAINING set only (test held out)")
 
-        n_startup_trials = max(9999, min(10000, int(0.001 * args.n_trials)))
+        n_startup_trials = min(999, int(0.001 * args.n_trials))
         if args.verbose: print(f"Starting Optuna optimization with TimeSeriesSplit and {n_startup_trials} random trials...")
         sampler = optuna.samplers.TPESampler(
             seed=42,
