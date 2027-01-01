@@ -841,7 +841,7 @@ def save_best_model(output_dir, best_params, metrics_train, metrics_val, args, s
     else:
         oe_tag = ""
 
-    model_name = f"oerh__m{metric}__la{args.lookahead_bars}__{threshold_tag}__tt{args.target_type}__twr{score:.4f}__sd{signal_density:.4f}__ds{args.dataset_id}__cdb{best_params.get('cooldown_bars', 0)}__{args.ticker}{oe_tag}__{timestamp}.pkl"
+    model_name = f"oerh2027__m{metric}__la{args.lookahead_bars}__{threshold_tag}__tt{args.target_type}__twr{score:.4f}__sd{signal_density:.4f}__ds{args.dataset_id}__cdb{best_params.get('cooldown_bars', 0)}__{args.ticker}{oe_tag}__{timestamp}.pkl"
     model_filename = os.path.join(output_dir, model_name)
     model_data = {
         'best_params': best_params,
